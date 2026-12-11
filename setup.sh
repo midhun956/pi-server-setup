@@ -1024,6 +1024,16 @@ if $DO_WEBDAV; then
       - \"@/\""
     fi
 
+    WEBDAV_ASSETS_FLAG=""
+    WEBDAV_ASSETS_VOL=""
+    if [[ -d "${SCRIPT_DIR}/assets/dufs" ]]; then
+        mkdir -p "${WD_DIR}/assets"
+        cp -r "${SCRIPT_DIR}/assets/dufs/"* "${WD_DIR}/assets/"
+        WEBDAV_ASSETS_FLAG="      - --assets
+      - /assets"
+        WEBDAV_ASSETS_VOL="      - ./assets:/assets:ro"
+    fi
+
     cat > "${WD_DIR}/compose.yaml" << EOF
 services:
   webdav:
@@ -1041,9 +1051,11 @@ ${WEBDAV_RW_FLAGS}
       - --allow-archive
       - --hidden
       - ".stfolder,.stversions,.Trash-1000,.thumbnails"
+${WEBDAV_ASSETS_FLAG}
 ${WEBDAV_AUTH_YAML}
     volumes:
       - ${MEDIA_DIR}:/music${WEBDAV_VOL_MODE}
+${WEBDAV_ASSETS_VOL}
     restart: unless-stopped
     networks:
       - homelab
@@ -1067,9 +1079,11 @@ ${WEBDAV_RW_FLAGS}
       - /certs/webdav.crt
       - --tls-key
       - /certs/webdav.key
+${WEBDAV_ASSETS_FLAG}
 ${WEBDAV_AUTH_YAML}
     volumes:
       - ${MEDIA_DIR}:/music${WEBDAV_VOL_MODE}
+${WEBDAV_ASSETS_VOL}
       - ./certs/webdav.crt:/certs/webdav.crt:ro
       - ./certs/webdav.key:/certs/webdav.key:ro
     restart: unless-stopped
