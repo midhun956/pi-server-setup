@@ -213,7 +213,7 @@ class Uploader {
       ${getPathSvg()}
     </td>
     <td class="path cell-name">
-      <a href="${url}">${encodedName}</a>
+      <a id="uploadName${idx}" href="${url}">${encodedName}</a>
     </td>
     <td class="cell-status" id="uploadStatus${idx}"></td>
     <td class="cell-size" id="uploadSize${idx}"></td>
@@ -223,6 +223,7 @@ class Uploader {
   </tr>`);
     $uploadersTable.classList.remove("hidden");
     $emptyFolder.classList.add("hidden");
+    this.$link = document.getElementById(`uploadName${idx}`);
     this.$status = document.getElementById(`uploadStatus${idx}`);
     this.$percent = document.getElementById(`uploadPercent${idx}`);
     this.$size = document.getElementById(`uploadSize${idx}`);
@@ -241,6 +242,60 @@ class Uploader {
       }
     });
     Uploader.queues.push(this);
+    Uploader.runQueue();
+  }
+
+  async resolveDuplicate() {
+    if (this.uploadOffset > 0) return "overwrite";
+    let exists = false;
+    try {
+      const res = await fetch(this.url, { method: "HEAD" });
+      exists = res.status === 200;
+    } catch {
+      return "overwrite";
+    }
+    if (!exists) return "overwrite";
+
+    const action = await Uploader.askConflictAction(this.name);
+    if (action === "keep") {
+      const slash = this.name.lastIndexOf("/");
+      const dir = slash >= 0 ? this.name.slice(0, slash + 1) : "";
+      const fileName = slash >= 0 ? this.name.slice(slash + 1) : this.name;
+      const dot = fileName.lastIndexOf(".");
+      const stem = dot > 0 ? fileName.slice(0, dot) : fileName;
+      const ext = dot > 0 ? fileName.slice(dot) : "";
+      let n = 1;
+      while (true) {
+        const candidateName = `${dir}${stem} (${n})${ext}`;
+        const candidateUrl = newUrl(candidateName);
+        try {
+          const check = await fetch(candidateUrl, { method: "HEAD" });
+          if (check.status !== 200) {
+            this.name = candidateName;
+            this.url = candidateUrl;
+            if (this.$link) {
+              this.$link.href = candidateUrl;
+              this.$link.textContent = candidateName;
+            }
+            break;
+          }
+        } catch {
+          this.name = candidateName;
+          this.url = candidateUrl;
+          break;
+        }
+        n++;
+      }
+    }
+    return action;
+  }
+
+  skip() {
+    this.$status.textContent = "Skipped";
+    this.$speed.textContent = "";
+    this.$eta.textContent = "";
+    Uploader.runnings--;
+    Uploader.resetBatchPolicyIfIdle();
     Uploader.runQueue();
   }
 
@@ -339,6 +394,7 @@ class Uploader {
     this.$eta.textContent = "";
     failUploaders.delete(this.idx);
     Uploader.runnings--;
+    Uploader.resetBatchPolicyIfIdle();
     Uploader.runQueue();
   }
 
@@ -348,6 +404,7 @@ class Uploader {
     this.$eta.textContent = "";
     failUploaders.set(this.idx, this);
     Uploader.runnings--;
+    Uploader.resetBatchPolicyIfIdle();
     Uploader.runQueue();
   }
 }
@@ -357,6 +414,57 @@ Uploader.globalIdx = 0;
 Uploader.runnings = 0;
 
 Uploader.auth = false;
+
+Uploader.conflictPolicy = null;
+
+Uploader.conflictQueue = Promise.resolve();
+
+Uploader.resetBatchPolicyIfIdle = () => {
+  if (Uploader.runnings === 0 && Uploader.queues.length === 0) {
+    Uploader.conflictPolicy = null;
+  }
+};
+
+Uploader.askConflictAction = (fileName) => {
+  const next = Uploader.conflictQueue.then(() => {
+    if (Uploader.conflictPolicy) return Uploader.conflictPolicy;
+    return new Promise((resolve) => {
+      const $modal = document.getElementById("conflict-modal");
+      const $msg = document.getElementById("conflict-message");
+      const $applyAll = document.getElementById("conflict-apply-all");
+      const $skip = document.getElementById("conflict-skip");
+      const $keep = document.getElementById("conflict-keep");
+      const $overwrite = document.getElementById("conflict-overwrite");
+      if (!$modal || !$msg) {
+        resolve("skip");
+        return;
+      }
+      $msg.textContent = `"${fileName}" already exists on the server. What would you like to do?`;
+      $applyAll.checked = false;
+      $modal.classList.remove("hidden");
+
+      const finish = (choice) => {
+        if ($applyAll.checked) {
+          Uploader.conflictPolicy = choice;
+        }
+        $modal.classList.add("hidden");
+        $skip.removeEventListener("click", onSkip);
+        $keep.removeEventListener("click", onKeep);
+        $overwrite.removeEventListener("click", onOverwrite);
+        resolve(choice);
+      };
+      const onSkip = () => finish("skip");
+      const onKeep = () => finish("keep");
+      const onOverwrite = () => finish("overwrite");
+
+      $skip.addEventListener("click", onSkip);
+      $keep.addEventListener("click", onKeep);
+      $overwrite.addEventListener("click", onOverwrite);
+    });
+  });
+  Uploader.conflictQueue = next.catch(() => {});
+  return next;
+};
 
 /**
  * @type Uploader[]
@@ -376,6 +484,11 @@ Uploader.runQueue = async () => {
     } catch {
       Uploader.auth = false;
     }
+  }
+  const action = await uploader.resolveDuplicate();
+  if (action === "skip") {
+    uploader.skip();
+    return;
   }
   uploader.ajax();
 }

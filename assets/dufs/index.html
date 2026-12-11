@@ -138,6 +138,21 @@
       <textarea id="editor" class="editor hidden" aria-label="Editor" cols="10"></textarea>
     </div>
   </div>
+  <div id="conflict-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <div class="modal-title">File already exists</div>
+      <div class="modal-body" id="conflict-message"></div>
+      <label class="modal-checkbox">
+        <input type="checkbox" id="conflict-apply-all">
+        <span>Apply to all remaining conflicts</span>
+      </label>
+      <div class="modal-actions">
+        <button type="button" class="btn btn-secondary" id="conflict-skip">Skip</button>
+        <button type="button" class="btn btn-secondary" id="conflict-keep">Keep Both</button>
+        <button type="button" class="btn btn-danger" id="conflict-overwrite">Overwrite</button>
+      </div>
+    </div>
+  </div>
   <template id="index-data">__INDEX_DATA__</template>
   <script src="__ASSETS_PREFIX__index.js"></script>
 </body>
