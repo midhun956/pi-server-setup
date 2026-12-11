@@ -359,7 +359,7 @@ fi
 section "Installing Base Dependencies"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -y
-apt-get install -y curl wget git ca-certificates gnupg psmisc iw avahi-daemon util-linux parted
+apt-get install -y curl wget git ca-certificates gnupg psmisc iw avahi-daemon util-linux parted openssl
 
 if $DO_NOPASSWD; then
     echo "${TARGET_USER} ALL=(ALL) NOPASSWD: ALL" > "/etc/sudoers.d/010_${TARGET_USER}-nopasswd"
@@ -607,7 +607,7 @@ MOUNT_POINT="${SSD_MOUNT}"
 TARGET_USER="${TARGET_USER}"
 TARGET_UID="${TARGET_UID}"
 TARGET_GID="${TARGET_GID}"
-CONTAINERS="navidrome filebrowser syncthing glances homepage webdav"
+CONTAINERS="navidrome filebrowser syncthing glances homepage webdav webdav-https"
 LOG_FILE="/var/log/ssd-self-healing.log"
 
 log() {
@@ -724,7 +724,7 @@ EOF
 set -euo pipefail
 
 MOUNT_POINT="${SSD_MOUNT}"
-CONTAINERS="navidrome filebrowser syncthing glances homepage webdav"
+CONTAINERS="navidrome filebrowser syncthing glances homepage webdav webdav-https"
 
 echo "Preparing SSD at \$MOUNT_POINT for safe removal..."
 
@@ -945,46 +945,6 @@ EOF
     log_ok "Syncthing deployed on port 8384 (sync port 22000)."
 fi
 
-if $DO_WEBDAV; then
-    section "Deploying WebDAV Server (dufs)"
-    mkdir -p "${TARGET_HOME}/webdav"
-    WEBDAV_AUTH_YAML=""
-    if [[ -n "$WEBDAV_PASS" ]]; then
-        WEBDAV_AUTH_YAML="      - --auth
-      - \"${TARGET_USER}:${WEBDAV_PASS}@/\""
-    fi
-
-    cat > "${TARGET_HOME}/webdav/compose.yaml" << EOF
-services:
-  webdav:
-    image: sigoden/dufs:latest
-    container_name: webdav
-    user: "${TARGET_UID}:${TARGET_GID}"
-    ports:
-      - "8085:5000"
-    command:
-      - /music
-      - --port
-      - "5000"
-      - --allow-search
-      - --hidden
-      - ".stfolder,.stversions,.Trash-1000,.thumbnails"
-${WEBDAV_AUTH_YAML}
-    volumes:
-      - ${MEDIA_DIR}:/music:ro
-    restart: unless-stopped
-    networks:
-      - homelab
-
-networks:
-  homelab:
-    external: true
-EOF
-    chown -R "${TARGET_USER}:${TARGET_GROUP}" "${TARGET_HOME}/webdav"
-    (cd "${TARGET_HOME}/webdav" && docker compose up -d)
-    log_ok "WebDAV deployed on port 8085 (read-only)."
-fi
-
 # ------------------------------------------------------------------------------
 # 7. Administration & Remote Access Tools
 # ------------------------------------------------------------------------------
@@ -1015,6 +975,104 @@ if $DO_RPI_CONNECT; then
 fi
 
 TS_IP="$(tailscale ip -4 2>/dev/null || true)"
+TS_FQDN="$(tailscale status --json 2>/dev/null | python3 -c "import sys, json; print(json.load(sys.stdin).get('Self',{}).get('DNSName','').rstrip('.'))" 2>/dev/null || true)"
+
+if $DO_WEBDAV; then
+    section "Deploying WebDAV Server (HTTP :8085 & HTTPS :8086)"
+    WD_DIR="${TARGET_HOME}/webdav"
+    mkdir -p "${WD_DIR}/certs"
+
+    openssl genrsa -out "${WD_DIR}/certs/ca.key" 2048 2>/dev/null
+    openssl req -x509 -new -nodes -key "${WD_DIR}/certs/ca.key" -sha256 -days 3650 \
+        -subj "/CN=${PI_HOSTNAME} Local Root CA" -out "${WD_DIR}/certs/ca.crt"
+
+    {
+        echo "authorityKeyIdentifier=keyid,issuer"
+        echo "basicConstraints=CA:FALSE"
+        echo "keyUsage = digitalSignature, nonRepudiation, keyEncipherment, dataEncipherment"
+        echo "extendedKeyUsage = serverAuth"
+        echo "subjectAltName = @alt_names"
+        echo ""
+        echo "[alt_names]"
+        echo "DNS.1 = ${PI_HOSTNAME}.local"
+        echo "DNS.2 = ${PI_HOSTNAME}"
+        echo "DNS.3 = localhost"
+        [[ -n "$TS_FQDN" ]] && echo "DNS.4 = ${TS_FQDN}"
+        echo "IP.1 = 127.0.0.1"
+        [[ -n "$LAN_IP" ]] && echo "IP.2 = ${LAN_IP}"
+        [[ -n "$TS_IP" ]] && echo "IP.3 = ${TS_IP}"
+    } > "${WD_DIR}/certs/san.ext"
+
+    openssl genrsa -out "${WD_DIR}/certs/webdav.key" 2048 2>/dev/null
+    openssl req -new -key "${WD_DIR}/certs/webdav.key" -subj "/CN=${PI_HOSTNAME}.local" -out "${WD_DIR}/certs/webdav.csr"
+    openssl x509 -req -in "${WD_DIR}/certs/webdav.csr" -CA "${WD_DIR}/certs/ca.crt" -CAkey "${WD_DIR}/certs/ca.key" \
+        -CAcreateserial -out "${WD_DIR}/certs/webdav.crt" -days 3650 -sha256 -extfile "${WD_DIR}/certs/san.ext"
+    rm -f "${WD_DIR}/certs/webdav.csr" "${WD_DIR}/certs/san.ext" "${WD_DIR}/certs/ca.srl"
+    chmod 644 "${WD_DIR}/certs/ca.crt" "${WD_DIR}/certs/webdav.crt"
+    chmod 600 "${WD_DIR}/certs/ca.key" "${WD_DIR}/certs/webdav.key"
+
+    WEBDAV_AUTH_YAML=""
+    if [[ -n "$WEBDAV_PASS" ]]; then
+        WEBDAV_AUTH_YAML="      - --auth
+      - \"${TARGET_USER}:${WEBDAV_PASS}@/\""
+    fi
+
+    cat > "${WD_DIR}/compose.yaml" << EOF
+services:
+  webdav:
+    image: sigoden/dufs:latest
+    container_name: webdav
+    user: "${TARGET_UID}:${TARGET_GID}"
+    ports:
+      - "8085:5000"
+    command:
+      - /music
+      - --port
+      - "5000"
+      - --allow-search
+      - --hidden
+      - ".stfolder,.stversions,.Trash-1000,.thumbnails"
+${WEBDAV_AUTH_YAML}
+    volumes:
+      - ${MEDIA_DIR}:/music:ro
+    restart: unless-stopped
+    networks:
+      - homelab
+
+  webdav-https:
+    image: sigoden/dufs:latest
+    container_name: webdav-https
+    user: "${TARGET_UID}:${TARGET_GID}"
+    ports:
+      - "8086:5000"
+    command:
+      - /music
+      - --port
+      - "5000"
+      - --allow-search
+      - --hidden
+      - ".stfolder,.stversions,.Trash-1000,.thumbnails"
+      - --tls-cert
+      - /certs/webdav.crt
+      - --tls-key
+      - /certs/webdav.key
+${WEBDAV_AUTH_YAML}
+    volumes:
+      - ${MEDIA_DIR}:/music:ro
+      - ./certs/webdav.crt:/certs/webdav.crt:ro
+      - ./certs/webdav.key:/certs/webdav.key:ro
+    restart: unless-stopped
+    networks:
+      - homelab
+
+networks:
+  homelab:
+    external: true
+EOF
+    chown -R "${TARGET_USER}:${TARGET_GROUP}" "${WD_DIR}"
+    (cd "${WD_DIR}" && docker compose up -d)
+    log_ok "WebDAV deployed on HTTP :8085 and HTTPS :8086 (read-only)."
+fi
 
 # ------------------------------------------------------------------------------
 # 8. Homepage Dashboard & Glances
@@ -1185,10 +1243,10 @@ EOF
             cat << EOF
     - WebDAV:
         icon: mdi-folder-network
-        href: http://${PI_HOSTNAME}.local:8085
-        description: Read-only WebDAV audio stream
+        href: https://${PI_HOSTNAME}.local:8086
+        description: HTTPS WebDAV audio stream
         server: my-docker
-        container: webdav
+        container: webdav-https
         showStats: true
 EOF
         fi
@@ -1450,7 +1508,10 @@ if $DO_DOCKER || $DO_NAVIDROME || $DO_FILEBROWSER || $DO_SYNCTHING || $DO_WEBDAV
     if $DO_NAVIDROME;   then echo "  • Navidrome Music     : http://${ACCESS_HOST}:4533  (compose: ${TARGET_HOME}/navidrome)"; fi
     if $DO_FILEBROWSER; then echo "  • FileBrowser Quantum : http://${ACCESS_HOST}:8080  (user: admin, compose: ${TARGET_HOME}/filebrowser-quantum)"; fi
     if $DO_SYNCTHING;   then echo "  • Syncthing GUI       : http://${ACCESS_HOST}:8384  (sync port 22000, compose: ${TARGET_HOME}/syncthing)"; fi
-    if $DO_WEBDAV;      then echo "  • WebDAV Stream       : http://${ACCESS_HOST}:8085  (read-only for BitChord, compose: ${TARGET_HOME}/webdav)"; fi
+    if $DO_WEBDAV;      then
+        echo "  • WebDAV HTTPS        : https://${ACCESS_HOST}:8086 (HTTP :8085, compose: ${TARGET_HOME}/webdav)"
+        echo "      Local CA cert     : ${TARGET_HOME}/webdav/certs/ca.crt"
+    fi
     if $DO_HOMEPAGE;    then echo "  • Glances Monitor     : http://${ACCESS_HOST}:61208 (compose: ${TARGET_HOME}/homepage)"; fi
     if $DO_COCKPIT;     then echo "  • Cockpit Console     : https://${ACCESS_HOST}:9090"; fi
     if [[ -n "${TS_IP:-}" ]]; then
