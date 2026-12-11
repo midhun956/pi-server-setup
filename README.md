@@ -35,7 +35,8 @@ The script automatically elevates with `sudo` and prompts you step-by-step with 
 - **WebDAV (`dufs`)** (`:8085` HTTP / `:8086` HTTPS) — Lightweight read-only WebDAV streaming for BitChord & mobile/desktop players (auto-generates local CA + SAN TLS cert)
 - **Homepage + Glances** (`:3000` / `:61208`) — Glassmorphic dashboard with automatic hostname/IP link rewriting (works over LAN IP, `.local`, and Tailscale)
 
-### 4. System Administration & Remote Access
+### 4. File Sharing, System Admin & Remote Access
+- **SMB / Samba** (`:445`) — Read-only `music` network share (`SMB2+`, guest access) for BitChord, Windows, macOS, and Android; integrated with SSD hotplug & `ssd-eject`
 - **Cockpit** (`:9090`) — Web-based Linux administration console
 - **Tailscale** — Mesh VPN
 - **Raspberry Pi Connect Lite** — Headless remote shell

@@ -318,10 +318,12 @@ fi
 
 section "4. Administration & Remote Access Tools"
 
+DO_SMB=false
 DO_COCKPIT=false
 DO_TAILSCALE=false
 DO_RPI_CONNECT=false
 
+ask_yn "Install SMB / Samba file share (read-only music share on port 445 for BitChord & Windows/Mac)?" "Y" && DO_SMB=true
 ask_yn "Install Cockpit (web Linux system console on port 9090)?" "Y" && DO_COCKPIT=true
 ask_yn "Install Tailscale (mesh VPN for remote access)?" "N" && DO_TAILSCALE=true
 ask_yn "Install Raspberry Pi Connect Lite (headless remote terminal)?" "N" && DO_RPI_CONNECT=true
@@ -343,6 +345,7 @@ echo "  FileBrowser           : $DO_FILEBROWSER"
 echo "  Syncthing             : $DO_SYNCTHING"
 echo "  WebDAV                : $DO_WEBDAV"
 echo "  Homepage + Glances    : $DO_HOMEPAGE"
+echo "  SMB / Samba           : $DO_SMB"
 echo "  Cockpit               : $DO_COCKPIT"
 echo "  Tailscale             : $DO_TAILSCALE"
 echo "  Pi Connect Lite       : $DO_RPI_CONNECT"
@@ -714,6 +717,11 @@ if command -v docker >/dev/null 2>&1; then
     done
 fi
 
+if systemctl is-enabled --quiet smbd 2>/dev/null; then
+    log "Restarting Samba (smbd/nmbd)..."
+    systemctl restart smbd nmbd 2>/dev/null || true
+fi
+
 log "=== SSD Hotplug Recovery Completed Successfully ==="
 exit 0
 EOF
@@ -736,6 +744,11 @@ if command -v docker >/dev/null 2>&1; then
             docker stop "\$c" >/dev/null 2>&1 || true
         fi
     done
+fi
+
+if systemctl is-active --quiet smbd 2>/dev/null; then
+    echo "  Stopping Samba (smbd/nmbd)..."
+    systemctl stop smbd nmbd 2>/dev/null || true
 fi
 
 echo "Flushing write buffers to SSD (sync)..."
@@ -1072,6 +1085,50 @@ EOF
     chown -R "${TARGET_USER}:${TARGET_GROUP}" "${WD_DIR}"
     (cd "${WD_DIR}" && docker compose up -d)
     log_ok "WebDAV deployed on HTTP :8085 and HTTPS :8086 (read-only)."
+fi
+
+if $DO_SMB; then
+    section "Installing & Configuring SMB / Samba Share"
+    apt-get install -y samba smbclient
+    [[ -f /etc/samba/smb.conf && ! -f /etc/samba/smb.conf.bak ]] && cp /etc/samba/smb.conf /etc/samba/smb.conf.bak
+
+    cat > /etc/samba/smb.conf << EOF
+[global]
+   workgroup = WORKGROUP
+   server string = Raspberry Pi Media Server
+   log file = /var/log/samba/log.%m
+   max log size = 1000
+   logging = file
+   panic action = /usr/share/samba/panic-action %d
+   server role = standalone server
+   obey pam restrictions = yes
+   unix password sync = no
+   map to guest = bad user
+   server min protocol = SMB2
+
+[music]
+   comment = Raspberry Pi Lossless Music Library
+   path = ${MEDIA_DIR}
+   browseable = yes
+   read only = yes
+   guest ok = yes
+   force user = ${TARGET_USER}
+   veto files = /.stfolder/.stversions/.Trash-1000/.thumbnails/
+   delete veto files = no
+EOF
+
+    if [[ -n "$SSD_MOUNT_UNIT" ]]; then
+        mkdir -p /etc/systemd/system/smbd.service.d
+        cat > /etc/systemd/system/smbd.service.d/mount-dependency.conf << EOF
+[Unit]
+After=${SSD_MOUNT_UNIT}
+EOF
+        systemctl daemon-reload
+    fi
+
+    systemctl enable --now smbd nmbd
+    systemctl restart smbd nmbd
+    log_ok "SMB share 'music' active on port 445 (guest read-only)."
 fi
 
 # ------------------------------------------------------------------------------
@@ -1502,7 +1559,7 @@ if $HAS_SSD; then
     fi
 fi
 
-if $DO_DOCKER || $DO_NAVIDROME || $DO_FILEBROWSER || $DO_SYNCTHING || $DO_WEBDAV || $DO_HOMEPAGE || $DO_COCKPIT; then
+if $DO_DOCKER || $DO_NAVIDROME || $DO_FILEBROWSER || $DO_SYNCTHING || $DO_WEBDAV || $DO_HOMEPAGE || $DO_SMB || $DO_COCKPIT; then
     echo -e "\n${BOLD}[3] Installed Services & URLs${NC}"
     if $DO_HOMEPAGE;    then echo "  • Homepage Dashboard  : http://${ACCESS_HOST}:3000  (or http://${PI_HOSTNAME}.local:3000)"; fi
     if $DO_NAVIDROME;   then echo "  • Navidrome Music     : http://${ACCESS_HOST}:4533  (compose: ${TARGET_HOME}/navidrome)"; fi
@@ -1512,6 +1569,7 @@ if $DO_DOCKER || $DO_NAVIDROME || $DO_FILEBROWSER || $DO_SYNCTHING || $DO_WEBDAV
         echo "  • WebDAV HTTPS        : https://${ACCESS_HOST}:8086 (HTTP :8085, compose: ${TARGET_HOME}/webdav)"
         echo "      Local CA cert     : ${TARGET_HOME}/webdav/certs/ca.crt"
     fi
+    if $DO_SMB;         then echo "  • SMB / Samba Share   : //${ACCESS_HOST}/music (port 445, share: music, guest read-only)"; fi
     if $DO_HOMEPAGE;    then echo "  • Glances Monitor     : http://${ACCESS_HOST}:61208 (compose: ${TARGET_HOME}/homepage)"; fi
     if $DO_COCKPIT;     then echo "  • Cockpit Console     : https://${ACCESS_HOST}:9090"; fi
     if [[ -n "${TS_IP:-}" ]]; then
