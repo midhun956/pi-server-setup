@@ -306,9 +306,9 @@ if $DO_DOCKER || command -v docker >/dev/null 2>&1; then
         FB_PASS="$(ask_secret "  Set FileBrowser admin password" "changeme123")"
     fi
     ask_yn "Install Syncthing (multi-device file sync on ports 8384/22000)?" "Y" && DO_SYNCTHING=true
-    if ask_yn "Install WebDAV server (read-only FLAC streaming on port 8085 for BitChord/players)?" "Y"; then
+    if ask_yn "Install WebDAV / dufs server (port 8085 HTTP / 8086 HTTPS)?" "Y"; then
         DO_WEBDAV=true
-        WEBDAV_PASS="$(ask_secret "  Set WebDAV password for user '$TARGET_USER' (press Enter for guest read-only)")"
+        WEBDAV_PASS="$(ask_secret "  Set password for user '$TARGET_USER' to enable read-write uploads/edits (Enter = guest read-only)")"
     fi
     if ask_yn "Install Homepage + Glances (homelab dashboard on port 3000 & monitor on 61208)?" "Y"; then
         DO_HOMEPAGE=true
@@ -1024,10 +1024,17 @@ if $DO_WEBDAV; then
     chmod 644 "${WD_DIR}/certs/ca.crt" "${WD_DIR}/certs/webdav.crt"
     chmod 600 "${WD_DIR}/certs/ca.key" "${WD_DIR}/certs/webdav.key"
 
+    WEBDAV_RW_FLAGS=""
     WEBDAV_AUTH_YAML=""
+    WEBDAV_VOL_MODE=":ro"
     if [[ -n "$WEBDAV_PASS" ]]; then
+        WEBDAV_VOL_MODE=""
+        WEBDAV_RW_FLAGS="      - --allow-upload
+      - --allow-delete"
         WEBDAV_AUTH_YAML="      - --auth
-      - \"${TARGET_USER}:${WEBDAV_PASS}@/\""
+      - \"${TARGET_USER}:${WEBDAV_PASS}@/:rw\"
+      - --auth
+      - \"@/\""
     fi
 
     cat > "${WD_DIR}/compose.yaml" << EOF
@@ -1042,12 +1049,14 @@ services:
       - /music
       - --port
       - "5000"
+${WEBDAV_RW_FLAGS}
       - --allow-search
+      - --allow-archive
       - --hidden
       - ".stfolder,.stversions,.Trash-1000,.thumbnails"
 ${WEBDAV_AUTH_YAML}
     volumes:
-      - ${MEDIA_DIR}:/music:ro
+      - ${MEDIA_DIR}:/music${WEBDAV_VOL_MODE}
     restart: unless-stopped
     networks:
       - homelab
@@ -1062,7 +1071,9 @@ ${WEBDAV_AUTH_YAML}
       - /music
       - --port
       - "5000"
+${WEBDAV_RW_FLAGS}
       - --allow-search
+      - --allow-archive
       - --hidden
       - ".stfolder,.stversions,.Trash-1000,.thumbnails"
       - --tls-cert
@@ -1071,7 +1082,7 @@ ${WEBDAV_AUTH_YAML}
       - /certs/webdav.key
 ${WEBDAV_AUTH_YAML}
     volumes:
-      - ${MEDIA_DIR}:/music:ro
+      - ${MEDIA_DIR}:/music${WEBDAV_VOL_MODE}
       - ./certs/webdav.crt:/certs/webdav.crt:ro
       - ./certs/webdav.key:/certs/webdav.key:ro
     restart: unless-stopped
@@ -1084,7 +1095,7 @@ networks:
 EOF
     chown -R "${TARGET_USER}:${TARGET_GROUP}" "${WD_DIR}"
     (cd "${WD_DIR}" && docker compose up -d)
-    log_ok "WebDAV deployed on HTTP :8085 and HTTPS :8086 (read-only)."
+    log_ok "WebDAV deployed on HTTP :8085 and HTTPS :8086."
 fi
 
 if $DO_SMB; then
