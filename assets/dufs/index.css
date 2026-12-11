@@ -252,8 +252,14 @@ svg {
 .paths-table .cell-actions {
   display: flex;
   align-items: center;
-  gap: 8px;
+  justify-content: flex-end;
+  gap: 6px;
   padding-left: 0.5em;
+}
+
+.paths-table th.cell-actions {
+  display: table-cell;
+  text-align: right;
 }
 
 .paths-table .cell-actions svg {
@@ -308,9 +314,24 @@ svg {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  padding: 6px;
+  width: 30px;
+  height: 30px;
+  padding: 0;
   border-radius: 6px;
   cursor: pointer;
+  flex-shrink: 0;
+  color: inherit;
+  text-decoration: none;
+}
+
+.action-btn a {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  color: inherit;
+  text-decoration: none;
 }
 
 .action-btn:hover {
@@ -408,6 +429,13 @@ svg {
     padding: 0.25em 0.5em 2em;
   }
 
+  .paths-table,
+  .paths-table thead,
+  .paths-table tbody {
+    display: block;
+    width: 100%;
+  }
+
   .paths-table thead tr {
     display: flex;
     flex-wrap: wrap;
@@ -415,6 +443,8 @@ svg {
     gap: 8px;
     padding: 8px 4px;
     border-bottom: 1px solid var(--border-primary);
+    width: 100%;
+    box-sizing: border-box;
   }
 
   .paths-table thead .cell-actions {
@@ -439,6 +469,8 @@ svg {
       ".    date size";
     align-items: center;
     column-gap: 6px;
+    width: 100%;
+    box-sizing: border-box;
     padding: 8px 4px;
   }
 
@@ -477,7 +509,9 @@ svg {
 
   .paths-table tbody .cell-actions {
     grid-area: actions;
-    gap: 2px;
+    justify-self: end;
+    justify-content: flex-end;
+    gap: 4px;
     padding: 0;
   }
 
@@ -499,7 +533,9 @@ svg {
   }
 
   .action-btn {
-    padding: 8px;
+    width: 36px;
+    height: 36px;
+    padding: 0;
   }
 
   .path svg {
