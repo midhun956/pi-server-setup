@@ -291,8 +291,10 @@ DO_DOCKER=false
 DO_NAVIDROME=false
 DO_FILEBROWSER=false
 DO_SYNCTHING=false
+DO_WEBDAV=false
 DO_HOMEPAGE=false
 FB_PASS="changeme123"
+WEBDAV_PASS=""
 HOMEPAGE_TITLE="Raspberry Pi"
 
 ask_yn "Install Docker Engine, Docker Compose, and create 'homelab' network?" "Y" && DO_DOCKER=true
@@ -304,6 +306,10 @@ if $DO_DOCKER || command -v docker >/dev/null 2>&1; then
         FB_PASS="$(ask_secret "  Set FileBrowser admin password" "changeme123")"
     fi
     ask_yn "Install Syncthing (multi-device file sync on ports 8384/22000)?" "Y" && DO_SYNCTHING=true
+    if ask_yn "Install WebDAV server (read-only FLAC streaming on port 8085 for BitChord/players)?" "Y"; then
+        DO_WEBDAV=true
+        WEBDAV_PASS="$(ask_secret "  Set WebDAV password for user '$TARGET_USER' (press Enter for guest read-only)")"
+    fi
     if ask_yn "Install Homepage + Glances (homelab dashboard on port 3000 & monitor on 61208)?" "Y"; then
         DO_HOMEPAGE=true
         HOMEPAGE_TITLE="$(ask_input "  Homepage dashboard title" "Raspberry Pi")"
@@ -335,6 +341,7 @@ echo "  Docker + 'homelab'    : $DO_DOCKER"
 echo "  Navidrome             : $DO_NAVIDROME"
 echo "  FileBrowser           : $DO_FILEBROWSER"
 echo "  Syncthing             : $DO_SYNCTHING"
+echo "  WebDAV                : $DO_WEBDAV"
 echo "  Homepage + Glances    : $DO_HOMEPAGE"
 echo "  Cockpit               : $DO_COCKPIT"
 echo "  Tailscale             : $DO_TAILSCALE"
@@ -600,7 +607,7 @@ MOUNT_POINT="${SSD_MOUNT}"
 TARGET_USER="${TARGET_USER}"
 TARGET_UID="${TARGET_UID}"
 TARGET_GID="${TARGET_GID}"
-CONTAINERS="navidrome filebrowser syncthing glances homepage"
+CONTAINERS="navidrome filebrowser syncthing glances homepage webdav"
 LOG_FILE="/var/log/ssd-self-healing.log"
 
 log() {
@@ -717,7 +724,7 @@ EOF
 set -euo pipefail
 
 MOUNT_POINT="${SSD_MOUNT}"
-CONTAINERS="navidrome filebrowser syncthing glances homepage"
+CONTAINERS="navidrome filebrowser syncthing glances homepage webdav"
 
 echo "Preparing SSD at \$MOUNT_POINT for safe removal..."
 
@@ -938,6 +945,46 @@ EOF
     log_ok "Syncthing deployed on port 8384 (sync port 22000)."
 fi
 
+if $DO_WEBDAV; then
+    section "Deploying WebDAV Server (dufs)"
+    mkdir -p "${TARGET_HOME}/webdav"
+    WEBDAV_AUTH_YAML=""
+    if [[ -n "$WEBDAV_PASS" ]]; then
+        WEBDAV_AUTH_YAML="      - --auth
+      - \"${TARGET_USER}:${WEBDAV_PASS}@/\""
+    fi
+
+    cat > "${TARGET_HOME}/webdav/compose.yaml" << EOF
+services:
+  webdav:
+    image: sigoden/dufs:latest
+    container_name: webdav
+    user: "${TARGET_UID}:${TARGET_GID}"
+    ports:
+      - "8085:5000"
+    command:
+      - /music
+      - --port
+      - "5000"
+      - --allow-search
+      - --hidden
+      - ".stfolder,.stversions,.Trash-1000,.thumbnails"
+${WEBDAV_AUTH_YAML}
+    volumes:
+      - ${MEDIA_DIR}:/music:ro
+    restart: unless-stopped
+    networks:
+      - homelab
+
+networks:
+  homelab:
+    external: true
+EOF
+    chown -R "${TARGET_USER}:${TARGET_GROUP}" "${TARGET_HOME}/webdav"
+    (cd "${TARGET_HOME}/webdav" && docker compose up -d)
+    log_ok "WebDAV deployed on port 8085 (read-only)."
+fi
+
 # ------------------------------------------------------------------------------
 # 7. Administration & Remote Access Tools
 # ------------------------------------------------------------------------------
@@ -1057,6 +1104,14 @@ EOF
 ${WIDGET_SSD_DISK}
 EOF
 
+    MEDIA_COLS=3
+    MEDIA_COUNT=0
+    if $DO_NAVIDROME;   then MEDIA_COUNT=$((MEDIA_COUNT + 1)); fi
+    if $DO_FILEBROWSER; then MEDIA_COUNT=$((MEDIA_COUNT + 1)); fi
+    if $DO_SYNCTHING;   then MEDIA_COUNT=$((MEDIA_COUNT + 1)); fi
+    if $DO_WEBDAV;      then MEDIA_COUNT=$((MEDIA_COUNT + 1)); fi
+    if [[ $MEDIA_COUNT -ge 4 ]]; then MEDIA_COLS=4; elif [[ $MEDIA_COUNT -eq 2 ]]; then MEDIA_COLS=2; fi
+
     cat > "${HP_DIR}/config/settings.yaml" << EOF
 title: ${HOMEPAGE_TITLE}
 
@@ -1081,7 +1136,7 @@ iconStyle: color
 layout:
   Media & Storage:
     style: row
-    columns: 3
+    columns: ${MEDIA_COLS}
 
   Infrastructure:
     style: row
@@ -1124,6 +1179,17 @@ EOF
         href: http://${PI_HOSTNAME}.local:8384
         siteMonitor: http://${HOMELAB_GW}:8384
         description: Continuous multi-device music sync
+EOF
+        fi
+        if $DO_WEBDAV; then
+            cat << EOF
+    - WebDAV:
+        icon: mdi-folder-network
+        href: http://${PI_HOSTNAME}.local:8085
+        description: Read-only WebDAV audio stream
+        server: my-docker
+        container: webdav
+        showStats: true
 EOF
         fi
 
@@ -1378,12 +1444,13 @@ if $HAS_SSD; then
     fi
 fi
 
-if $DO_DOCKER || $DO_NAVIDROME || $DO_FILEBROWSER || $DO_SYNCTHING || $DO_HOMEPAGE || $DO_COCKPIT; then
+if $DO_DOCKER || $DO_NAVIDROME || $DO_FILEBROWSER || $DO_SYNCTHING || $DO_WEBDAV || $DO_HOMEPAGE || $DO_COCKPIT; then
     echo -e "\n${BOLD}[3] Installed Services & URLs${NC}"
     if $DO_HOMEPAGE;    then echo "  • Homepage Dashboard  : http://${ACCESS_HOST}:3000  (or http://${PI_HOSTNAME}.local:3000)"; fi
     if $DO_NAVIDROME;   then echo "  • Navidrome Music     : http://${ACCESS_HOST}:4533  (compose: ${TARGET_HOME}/navidrome)"; fi
     if $DO_FILEBROWSER; then echo "  • FileBrowser Quantum : http://${ACCESS_HOST}:8080  (user: admin, compose: ${TARGET_HOME}/filebrowser-quantum)"; fi
     if $DO_SYNCTHING;   then echo "  • Syncthing GUI       : http://${ACCESS_HOST}:8384  (sync port 22000, compose: ${TARGET_HOME}/syncthing)"; fi
+    if $DO_WEBDAV;      then echo "  • WebDAV Stream       : http://${ACCESS_HOST}:8085  (read-only for BitChord, compose: ${TARGET_HOME}/webdav)"; fi
     if $DO_HOMEPAGE;    then echo "  • Glances Monitor     : http://${ACCESS_HOST}:61208 (compose: ${TARGET_HOME}/homepage)"; fi
     if $DO_COCKPIT;     then echo "  • Cockpit Console     : https://${ACCESS_HOST}:9090"; fi
     if [[ -n "${TS_IP:-}" ]]; then
