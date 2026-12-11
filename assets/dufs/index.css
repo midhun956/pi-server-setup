@@ -408,12 +408,79 @@ svg {
     padding: 0.25em 0.5em 2em;
   }
 
-  .paths-table th,
-  .paths-table td {
-    padding: 10px 4px;
+  .paths-table thead tr {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 4px;
+    border-bottom: 1px solid var(--border-primary);
   }
 
-  .paths-table .cell-mtime,
+  .paths-table thead .cell-actions {
+    display: none;
+  }
+
+  .paths-table thead th {
+    width: auto !important;
+    max-width: none !important;
+    padding: 5px 10px;
+    background: var(--bg-secondary);
+    border: 1px solid var(--border-primary);
+    border-radius: 8px;
+    font-size: 0.85rem;
+  }
+
+  .paths-table tbody tr {
+    display: grid;
+    grid-template-columns: 28px minmax(0, 1fr) auto;
+    grid-template-areas:
+      "icon name actions"
+      ".    date size";
+    align-items: center;
+    column-gap: 6px;
+    padding: 8px 4px;
+  }
+
+  .paths-table tbody .cell-icon {
+    grid-area: icon;
+    width: 28px;
+    padding: 0;
+  }
+
+  .paths-table tbody .cell-name {
+    grid-area: name;
+    width: auto;
+    max-width: none;
+    min-width: 0;
+    padding: 0;
+  }
+
+  .paths-table tbody .cell-mtime {
+    grid-area: date;
+    display: block;
+    width: auto;
+    justify-self: start;
+    padding: 2px 0 0 0;
+    font-size: 0.78rem;
+  }
+
+  .paths-table tbody .cell-size {
+    grid-area: size;
+    display: block;
+    width: auto;
+    justify-self: end;
+    text-align: right;
+    padding: 2px 4px 0 0;
+    font-size: 0.78rem;
+  }
+
+  .paths-table tbody .cell-actions {
+    grid-area: actions;
+    gap: 2px;
+    padding: 0;
+  }
+
   .uploaders-table .cell-speed,
   .uploaders-table .cell-eta {
     display: none;
@@ -424,16 +491,6 @@ svg {
   .uploaders-table .cell-status {
     font-size: 0.82rem;
     padding-left: 0.35em;
-  }
-
-  .paths-table .cell-size {
-    width: auto;
-    font-size: 0.85em;
-  }
-
-  .paths-table .cell-actions {
-    gap: 4px;
-    padding-left: 0.25em;
   }
 
   .paths-table .cell-actions svg {
