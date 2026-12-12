@@ -313,7 +313,7 @@ def render_net() -> str:
 def handle_text(chat_id: str, text: str) -> None:
     cmd = text.strip().split()[0].lower()
     if cmd in ("/start", "/menu", "/help"):
-        send_msg(chat_id, f"🍓 <b>{socket.gethostname()} Control Panel</b>\nChoose an action:", main_menu_kb())
+        send_msg(chat_id, f"🥧 <b>{socket.gethostname()} Control Panel</b>\nChoose an action:", main_menu_kb())
     elif cmd == "/stats":
         send_msg(chat_id, render_stats(), {"inline_keyboard": [[{"text": "🔄 Refresh", "callback_data": "stats"}, {"text": "⬅️ Menu", "callback_data": "menu"}]]})
     elif cmd == "/docker":
@@ -347,7 +347,7 @@ def handle_callback(cb: dict) -> None:
 
     if data == "menu":
         answer_cb(cb_id)
-        edit_msg(chat_id, msg_id, f"🍓 <b>{socket.gethostname()} Control Panel</b>\nChoose an action:", main_menu_kb())
+        edit_msg(chat_id, msg_id, f"🥧 <b>{socket.gethostname()} Control Panel</b>\nChoose an action:", main_menu_kb())
     elif data == "stats":
         answer_cb(cb_id, "Updated")
         edit_msg(chat_id, msg_id, render_stats(), {"inline_keyboard": [[{"text": "🔄 Refresh", "callback_data": "stats"}, {"text": "⬅️ Menu", "callback_data": "menu"}]]})
