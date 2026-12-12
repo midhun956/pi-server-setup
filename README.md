@@ -32,7 +32,7 @@ The script automatically elevates with `sudo` and prompts you step-by-step with 
 - **Navidrome** (`:4533`) — FLAC lossless music streaming
 - **FileBrowser Quantum** (`:8080`) — Web file manager with `tmpfs` cache
 - **Syncthing** (`:8384` / `:22000`) — Continuous multi-device folder sync
-- **WebDAV (`dufs`)** (`:8085` HTTP / `:8086` HTTPS) — Lightweight read-only WebDAV streaming for BitChord & mobile/desktop players (auto-generates local CA + SAN TLS cert)
+- **WebDAV (`dufs`)** (`:8085` HTTP / `:8086` HTTPS) — Fast browser & WebDAV file/folder manager and transfer server (auto-generates local CA + SAN TLS cert)
 - **Homepage + Glances** (`:3000` / `:61208`) — Glassmorphic dashboard with automatic hostname/IP link rewriting (works over LAN IP, `.local`, and Tailscale)
 
 ### 4. System Administration & Remote Access

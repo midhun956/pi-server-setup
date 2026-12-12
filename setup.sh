@@ -1266,10 +1266,10 @@ EOF
         fi
         if $DO_WEBDAV; then
             cat << EOF
-    - WebDAV:
+    - WebDAV Files:
         icon: mdi-folder-network
         href: https://${PI_HOSTNAME}.local:8086
-        description: HTTPS WebDAV audio stream
+        description: Fast browser file & folder transfer
         server: my-docker
         container: webdav-https
         showStats: true
@@ -1534,7 +1534,7 @@ if $DO_DOCKER || $DO_NAVIDROME || $DO_FILEBROWSER || $DO_SYNCTHING || $DO_WEBDAV
     if $DO_FILEBROWSER; then echo "  • FileBrowser Quantum : http://${ACCESS_HOST}:8080  (user: admin, compose: ${TARGET_HOME}/filebrowser-quantum)"; fi
     if $DO_SYNCTHING;   then echo "  • Syncthing GUI       : http://${ACCESS_HOST}:8384  (sync port 22000, compose: ${TARGET_HOME}/syncthing)"; fi
     if $DO_WEBDAV;      then
-        echo "  • WebDAV HTTPS        : https://${ACCESS_HOST}:8086 (HTTP :8085, compose: ${TARGET_HOME}/webdav)"
+        echo "  • WebDAV Files        : https://${ACCESS_HOST}:8086 (HTTP :8085, compose: ${TARGET_HOME}/webdav)"
         echo "      Local CA cert     : ${TARGET_HOME}/webdav/certs/ca.crt"
     fi
     if $DO_HOMEPAGE;    then echo "  • Glances Monitor     : http://${ACCESS_HOST}:61208 (compose: ${TARGET_HOME}/homepage)"; fi
