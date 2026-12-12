@@ -237,6 +237,7 @@ if ask_yn "Does this Pi have an external SSD/USB drive to configure?" "N"; then
     else
         MEDIA_DIR="${SSD_MOUNT%/}"
     fi
+    DOWNLOADS_DIR="${SSD_MOUNT%/}/Downloads"
 
     DETECTED_FS="$(blkid -s TYPE -o value "$SSD_DEV" 2>/dev/null || true)"
     echo ""
@@ -283,6 +284,7 @@ if ask_yn "Does this Pi have an external SSD/USB drive to configure?" "N"; then
     ask_yn "Install self-healing boot repair, hotplug auto-mount, and ssd-eject utility for this SSD?" "Y" && DO_SSD_SELF_HEAL=true
 else
     MEDIA_DIR="$(ask_input "Local media directory path" "$TARGET_HOME/music")"
+    DOWNLOADS_DIR="${TARGET_HOME}/Downloads"
 fi
 
 section "3. Docker & Homelab Applications"
@@ -834,10 +836,10 @@ EOF
     fi
 fi
 
-# Ensure media directory exists
-mkdir -p "$MEDIA_DIR"
+# Ensure media and downloads directories exist
+mkdir -p "$MEDIA_DIR" "$DOWNLOADS_DIR"
 if [[ "${SSD_FSTYPE:-ext4}" != "ntfs" ]]; then
-    chown -R "${TARGET_USER}:${TARGET_GROUP}" "$MEDIA_DIR"
+    chown -R "${TARGET_USER}:${TARGET_GROUP}" "$MEDIA_DIR" "$DOWNLOADS_DIR"
 fi
 
 # ------------------------------------------------------------------------------
@@ -926,6 +928,9 @@ server:
     - path: /music
       config:
         defaultEnabled: true
+    - path: /downloads
+      config:
+        defaultEnabled: true
 EOF
     cat > "${TARGET_HOME}/filebrowser-quantum/compose.yml" << EOF
 services:
@@ -936,6 +941,7 @@ services:
       FILEBROWSER_ADMIN_PASSWORD: "${FB_PASS}"
     volumes:
       - ${MEDIA_DIR}:/music
+      - ${DOWNLOADS_DIR}:/downloads
       - ./data:/home/filebrowser/data
     tmpfs:
       - /home/filebrowser/data/tmp:size=256M,uid=${TARGET_UID},gid=${TARGET_GID},mode=1777
@@ -1021,11 +1027,7 @@ if $DO_TELEGRAM_BOT; then
         fi
     done
 
-    if $HAS_SSD; then
-        TG_DL_DIR="${SSD_MOUNT%/}/Downloads"
-    else
-        TG_DL_DIR="${TARGET_HOME}/Downloads"
-    fi
+    TG_DL_DIR="${DOWNLOADS_DIR}"
     mkdir -p "$TG_DL_DIR" 2>/dev/null || true
     chown "${TARGET_USER}:${TARGET_GROUP}" "$TG_DL_DIR" 2>/dev/null || true
 
@@ -1176,18 +1178,19 @@ services:
     ports:
       - "8085:5000"
     command:
-      - /music
+      - /srv
       - --port
       - "5000"
 ${WEBDAV_RW_FLAGS}
       - --allow-search
       - --allow-archive
       - --hidden
-      - ".stfolder,.stversions,.Trash-1000,.thumbnails"
+      - ".stfolder,.stversions,.Trash-1000,.thumbnails,.tmp_*,*.part,*.aria2"
 ${WEBDAV_ASSETS_FLAG}
 ${WEBDAV_AUTH_YAML}
     volumes:
-      - ${MEDIA_DIR}:/music${WEBDAV_VOL_MODE}
+      - ${MEDIA_DIR}:/srv/Music${WEBDAV_VOL_MODE}
+      - ${DOWNLOADS_DIR}:/srv/Downloads${WEBDAV_VOL_MODE}
 ${WEBDAV_ASSETS_VOL}
     restart: unless-stopped
     networks:
@@ -1200,14 +1203,14 @@ ${WEBDAV_ASSETS_VOL}
     ports:
       - "8086:5000"
     command:
-      - /music
+      - /srv
       - --port
       - "5000"
 ${WEBDAV_RW_FLAGS}
       - --allow-search
       - --allow-archive
       - --hidden
-      - ".stfolder,.stversions,.Trash-1000,.thumbnails"
+      - ".stfolder,.stversions,.Trash-1000,.thumbnails,.tmp_*,*.part,*.aria2"
       - --tls-cert
       - /certs/webdav.crt
       - --tls-key
@@ -1215,7 +1218,8 @@ ${WEBDAV_RW_FLAGS}
 ${WEBDAV_ASSETS_FLAG}
 ${WEBDAV_AUTH_YAML}
     volumes:
-      - ${MEDIA_DIR}:/music${WEBDAV_VOL_MODE}
+      - ${MEDIA_DIR}:/srv/Music${WEBDAV_VOL_MODE}
+      - ${DOWNLOADS_DIR}:/srv/Downloads${WEBDAV_VOL_MODE}
 ${WEBDAV_ASSETS_VOL}
       - ./certs/webdav.crt:/certs/webdav.crt:ro
       - ./certs/webdav.key:/certs/webdav.key:ro

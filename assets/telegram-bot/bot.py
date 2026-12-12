@@ -12,6 +12,7 @@ import mimetypes
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import threading
@@ -87,6 +88,17 @@ def tg_call(method: str, payload: dict, timeout: int = 35) -> dict | None:
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        try:
+            body = exc.read().decode("utf-8")
+            parsed = json.loads(body)
+            desc = str(parsed.get("description", "")).lower()
+            if "message is not modified" not in desc and "message to edit not found" not in desc:
+                print(f"[WARN] tg_call {method} HTTP {exc.code}: {parsed.get('description')}", flush=True)
+            return parsed
+        except Exception:
+            print(f"[WARN] tg_call {method} failed: {exc}", flush=True)
+            return None
     except Exception as exc:
         print(f"[WARN] tg_call {method} failed: {exc}", flush=True)
         return None
@@ -107,10 +119,11 @@ def send_msg(chat_id: str | int, text: str, reply_markup: dict | None = None) ->
     return None
 
 
-def edit_msg(chat_id: str | int, message_id: int | None, text: str, reply_markup: dict | None = None) -> None:
+def edit_msg(chat_id: str | int, message_id: int | None, text: str, reply_markup: dict | None = None, fallback_send: bool = True) -> str:
     if not message_id:
-        send_msg(chat_id, text, reply_markup)
-        return
+        if fallback_send:
+            send_msg(chat_id, text, reply_markup)
+        return "not_found"
     payload: dict = {
         "chat_id": chat_id,
         "message_id": message_id,
@@ -121,10 +134,18 @@ def edit_msg(chat_id: str | int, message_id: int | None, text: str, reply_markup
     if reply_markup:
         payload["reply_markup"] = reply_markup
     res = tg_call("editMessageText", payload)
-    if not res or not res.get("ok"):
-        if res and "message is not modified" in str(res.get("description", "")).lower():
-            return
+    if res and res.get("ok"):
+        return "ok"
+    desc = str((res or {}).get("description", "")).lower()
+    if "message is not modified" in desc:
+        return "not_modified"
+    if "message to edit not found" in desc or "message_id_invalid" in desc:
+        if fallback_send:
+            send_msg(chat_id, text, reply_markup)
+        return "not_found"
+    if fallback_send:
         send_msg(chat_id, text, reply_markup)
+    return "error"
 
 
 def answer_cb(cb_id: str, text: str = "", alert: bool = False) -> None:
@@ -276,12 +297,39 @@ def ensure_download_ready(needed_bytes: int = 0) -> tuple[bool, str]:
     return True, ""
 
 
-def new_job(label: str) -> tuple[str, dict]:
+def cleanup_stale_temps(directory: str) -> None:
+    """Remove leftover partial download folders/files from interrupted runs."""
+    if not os.path.isdir(directory):
+        return
+    if SSD_MOUNT and directory.startswith(SSD_MOUNT) and not os.path.ismount(SSD_MOUNT):
+        return
+    try:
+        for entry in os.listdir(directory):
+            fp = os.path.join(directory, entry)
+            if entry.startswith(".tmp_") and os.path.isdir(fp):
+                shutil.rmtree(fp, ignore_errors=True)
+            elif os.path.isfile(fp) and (entry.endswith(".aria2") or entry.endswith(".part") or entry.endswith(".ytdl")):
+                os.remove(fp)
+    except Exception as exc:
+        print(f"[WARN] cleanup_stale_temps failed: {exc}", flush=True)
+
+
+def new_job(label: str, status_msg_id: int | None = None) -> tuple[str, dict]:
     global DL_SEQ
     with DL_LOCK:
         DL_SEQ += 1
         jid = str(DL_SEQ)
-        job = {"id": jid, "label": label, "proc": None, "cancelled": False, "started": time.time()}
+        job = {
+            "id": jid,
+            "label": label,
+            "proc": None,
+            "cancelled": False,
+            "started": time.time(),
+            "status_msg_id": status_msg_id,
+            "progress": "Starting...",
+            "text": "",
+            "lock": threading.Lock(),
+        }
         ACTIVE_DOWNLOADS[jid] = job
         return jid, job
 
@@ -292,7 +340,55 @@ def finish_job(jid: str) -> None:
 
 
 def cancel_kb(jid: str) -> dict:
-    return {"inline_keyboard": [[{"text": "❌ Cancel Download", "callback_data": f"dlcancel:{jid}"}]]}
+    return {"inline_keyboard": [[
+        {"text": "📥 Downloads", "callback_data": "downloads"},
+        {"text": "❌ Cancel", "callback_data": f"dlcancel:{jid}"},
+    ]]}
+
+
+def stop_job_proc(job: dict) -> None:
+    """Terminate an entire download subprocess group cleanly so no partial files remain locked."""
+    job["cancelled"] = True
+    proc = job.get("proc")
+    if not proc or proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except Exception:
+        try:
+            proc.terminate()
+        except Exception:
+            return
+    deadline = time.time() + 2.0
+    while time.time() < deadline:
+        if proc.poll() is not None:
+            return
+        time.sleep(0.1)
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    try:
+        proc.wait(timeout=2)
+    except Exception:
+        pass
+
+
+def push_job_ui(chat_id: str, job: dict, text: str, reply_markup: dict | None = None, final: bool = False) -> None:
+    """Update the job's live message without re-sending if the user deleted it (unless final=True)."""
+    with job["lock"]:
+        job["text"] = text
+        mid = job.get("status_msg_id")
+        if mid is None:
+            if final:
+                job["status_msg_id"] = send_msg(chat_id, text, reply_markup)
+            return
+        res = edit_msg(chat_id, mid, text, reply_markup, fallback_send=final)
+        if res == "not_found" and not final:
+            job["status_msg_id"] = None
 
 
 def probe_url(url: str) -> tuple[str | None, str | None]:
@@ -346,29 +442,40 @@ def download_url_worker(chat_id: str, url: str) -> None:
     status_id = send_msg(chat_id, f"🔍 Checking link...\n<code>{html.escape(url[:200])}</code>")
     ctype, probed_name = probe_url(url)
     direct = is_direct_file_url(url, ctype, probed_name)
-    jid, job = new_job(probed_name or url[:50])
+    jid, job = new_job(probed_name or url[:50], status_msg_id=status_id)
+    tmp_dir = os.path.join(DOWNLOAD_DIR, f".tmp_{jid}")
 
     try:
+        os.makedirs(tmp_dir, exist_ok=True)
         if direct and shutil.which("aria2c"):
             safe_name = sanitize_filename(probed_name or "downloaded_file")
             dest_path = unique_path(DOWNLOAD_DIR, safe_name)
             final_name = os.path.basename(dest_path)
+            tmp_file = os.path.join(tmp_dir, final_name)
             job["label"] = final_name
-            edit_msg(chat_id, status_id, f"⬇️ <b>Downloading File</b>\n<code>{html.escape(final_name)}</code>", cancel_kb(jid))
+            job["progress"] = "Connecting..."
+            push_job_ui(chat_id, job, f"⬇️ <b>Downloading File</b>\n<code>{html.escape(final_name)}</code>", cancel_kb(jid))
 
             cmd = [
                 "aria2c",
                 "--user-agent=Mozilla/5.0",
                 "--summary-interval=2",
                 "--console-log-level=notice",
-                "--allow-overwrite=false",
-                "--auto-file-renaming=true",
+                "--file-allocation=none",
+                "--allow-overwrite=true",
                 "-x", "4", "-s", "4", "-k", "1M", "-c",
-                "-d", DOWNLOAD_DIR,
+                "-d", tmp_dir,
                 "-o", final_name,
                 url,
             ]
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                start_new_session=True,
+            )
             job["proc"] = proc
             last_edit = 0.0
             tail_lines: list[str] = []
@@ -382,49 +489,61 @@ def download_url_worker(chat_id: str, url: str) -> None:
                 if job["cancelled"]:
                     break
                 m = re.search(r"([0-9.]+[A-Za-z]+/[0-9.]+[A-Za-z]+\(\d+%\)).*?(DL:[0-9.]+[A-Za-z]+).*?(ETA:[^\s\]]+)?", line)
-                if m and time.time() - last_edit >= 3.0:
-                    last_edit = time.time()
+                if m:
                     eta = f" | {m.group(3)}" if m.group(3) else ""
-                    edit_msg(
-                        chat_id,
-                        status_id,
-                        f"⬇️ <b>Downloading</b>\n<code>{html.escape(final_name)}</code>\n• {m.group(1)} | {m.group(2)}/s{eta}",
-                        cancel_kb(jid),
-                    )
+                    prog_line = f"{m.group(1)} | {m.group(2)}/s{eta}"
+                    job["progress"] = prog_line
+                    if time.time() - last_edit >= 3.0:
+                        last_edit = time.time()
+                        push_job_ui(
+                            chat_id,
+                            job,
+                            f"⬇️ <b>Downloading</b>\n<code>{html.escape(final_name)}</code>\n• {prog_line}",
+                            cancel_kb(jid),
+                        )
             rc = proc.wait()
             if job["cancelled"]:
-                for p in (dest_path, dest_path + ".aria2"):
-                    if os.path.exists(p):
-                        os.remove(p)
-                edit_msg(chat_id, status_id, f"❌ Cancelled download: <code>{html.escape(final_name)}</code>")
+                push_job_ui(chat_id, job, f"❌ Cancelled download (freed disk space): <code>{html.escape(final_name)}</code>", final=True)
                 return
-            if rc == 0 and os.path.exists(dest_path):
+            if rc == 0 and os.path.exists(tmp_file):
+                dest_path = unique_path(DOWNLOAD_DIR, final_name)
+                os.replace(tmp_file, dest_path)
+                final_name = os.path.basename(dest_path)
                 sz = fmt_bytes(os.path.getsize(dest_path))
-                edit_msg(
+                push_job_ui(
                     chat_id,
-                    status_id,
+                    job,
                     f"✅ <b>Saved to SSD Downloads</b>\n• <b>File</b>: <code>{html.escape(final_name)}</code>\n• <b>Size</b>: {sz}\n• <b>Path</b>: <code>{html.escape(dest_path)}</code>",
                     {"inline_keyboard": [[{"text": "📥 View Downloads", "callback_data": "downloads"}, {"text": "⬅️ Menu", "callback_data": "menu"}]]},
+                    final=True,
                 )
             else:
                 err_txt = "\n".join(tail_lines[-4:])
-                edit_msg(chat_id, status_id, f"❌ Download failed (exit {rc}).\n<pre>{html.escape(err_txt[-500:])}</pre>")
+                push_job_ui(chat_id, job, f"❌ Download failed (exit {rc}).\n<pre>{html.escape(err_txt[-500:])}</pre>", final=True)
 
         elif shutil.which("yt-dlp"):
-            edit_msg(chat_id, status_id, f"🎬 <b>Downloading Video / Media</b>\n<code>{html.escape(url[:180])}</code>", cancel_kb(jid))
-            out_tmpl = os.path.join(DOWNLOAD_DIR, "%(title).120B.%(ext)s")
+            job["progress"] = "Fetching video info..."
+            push_job_ui(chat_id, job, f"🎬 <b>Downloading Video / Media</b>\n<code>{html.escape(url[:180])}</code>", cancel_kb(jid))
             cmd = [
                 "yt-dlp",
                 "--newline",
                 "--no-playlist",
                 "--restrict-filenames",
+                "-P", tmp_dir,
                 "-f", "bv*+ba/b",
                 "--merge-output-format", "mp4",
                 "--print", "after_move:FINAL_PATH:%(filepath)s",
-                "-o", out_tmpl,
+                "-o", "%(title).120B.%(ext)s",
                 url,
             ]
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                start_new_session=True,
+            )
             job["proc"] = proc
             last_edit = 0.0
             final_path = ""
@@ -437,34 +556,43 @@ def download_url_worker(chat_id: str, url: str) -> None:
                     continue
                 if line.startswith("FINAL_PATH:"):
                     final_path = line.split("FINAL_PATH:", 1)[1].strip()
+                    job["label"] = os.path.basename(final_path) or job["label"]
                     continue
                 tail_lines = (tail_lines + [line])[-8:]
                 if job["cancelled"]:
                     break
-                if line.startswith("[download]") and "%" in line and time.time() - last_edit >= 3.0:
-                    last_edit = time.time()
-                    edit_msg(chat_id, status_id, f"🎬 <b>Downloading</b>\n<code>{html.escape(line)}</code>", cancel_kb(jid))
+                if line.startswith("[download]") and "%" in line:
+                    job["progress"] = line.replace("[download]", "").strip()[:60]
+                    if time.time() - last_edit >= 3.0:
+                        last_edit = time.time()
+                        push_job_ui(chat_id, job, f"🎬 <b>Downloading</b>\n<code>{html.escape(line)}</code>", cancel_kb(jid))
 
             rc = proc.wait()
             if job["cancelled"]:
-                edit_msg(chat_id, status_id, "❌ Video download cancelled.")
+                push_job_ui(chat_id, job, "❌ Video download cancelled (freed disk space).", final=True)
                 return
             if rc == 0 and final_path and os.path.exists(final_path):
-                sz = fmt_bytes(os.path.getsize(final_path))
-                edit_msg(
+                safe_out = sanitize_filename(os.path.basename(final_path), "video.mp4")
+                dest_path = unique_path(DOWNLOAD_DIR, safe_out)
+                os.replace(final_path, dest_path)
+                sz = fmt_bytes(os.path.getsize(dest_path))
+                push_job_ui(
                     chat_id,
-                    status_id,
-                    f"✅ <b>Saved to SSD Downloads</b>\n• <b>File</b>: <code>{html.escape(os.path.basename(final_path))}</code>\n• <b>Size</b>: {sz}\n• <b>Path</b>: <code>{html.escape(final_path)}</code>",
+                    job,
+                    f"✅ <b>Saved to SSD Downloads</b>\n• <b>File</b>: <code>{html.escape(os.path.basename(dest_path))}</code>\n• <b>Size</b>: {sz}\n• <b>Path</b>: <code>{html.escape(dest_path)}</code>",
                     {"inline_keyboard": [[{"text": "📥 View Downloads", "callback_data": "downloads"}, {"text": "⬅️ Menu", "callback_data": "menu"}]]},
+                    final=True,
                 )
             else:
                 err_txt = "\n".join(tail_lines[-4:])
-                edit_msg(chat_id, status_id, f"❌ Video download failed (exit {rc}).\n<pre>{html.escape(err_txt[-500:])}</pre>")
+                push_job_ui(chat_id, job, f"❌ Video download failed (exit {rc}).\n<pre>{html.escape(err_txt[-500:])}</pre>", final=True)
         else:
-            edit_msg(chat_id, status_id, "❌ Neither `aria2c` nor `yt-dlp` is installed on the Pi.")
+            push_job_ui(chat_id, job, "❌ Neither <code>aria2c</code> nor <code>yt-dlp</code> is installed on the Pi.", final=True)
     except Exception as exc:
-        edit_msg(chat_id, status_id, f"❌ Download error: <code>{html.escape(str(exc))}</code>")
+        push_job_ui(chat_id, job, f"❌ Download error: <code>{html.escape(str(exc))}</code>", final=True)
     finally:
+        stop_job_proc(job)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
         finish_job(jid)
 
 
@@ -491,16 +619,27 @@ def download_tg_media_worker(chat_id: str, msg_id: int, file_id: str, file_name:
             )
             return
 
-        jid, job = new_job(final_name)
-        status_id = send_msg(chat_id, f"⬇️ <b>Downloading Large Telegram File</b>\n<code>{html.escape(final_name)}</code> ({fmt_bytes(file_size)})", cancel_kb(jid))
+        status_id = send_msg(chat_id, f"⬇️ <b>Downloading Large Telegram File</b>\n<code>{html.escape(final_name)}</code> ({fmt_bytes(file_size)})")
+        jid, job = new_job(final_name, status_msg_id=status_id)
+        job["progress"] = f"0 B / {fmt_bytes(file_size)} (0.0%)"
+        tmp_dir = os.path.join(DOWNLOAD_DIR, f".tmp_{jid}")
         helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "telethon_dl.py")
         try:
+            os.makedirs(tmp_dir, exist_ok=True)
+            tmp_dest = os.path.join(tmp_dir, final_name)
+            push_job_ui(
+                chat_id,
+                job,
+                f"⬇️ <b>Downloading Large Telegram File</b>\n<code>{html.escape(final_name)}</code> ({fmt_bytes(file_size)})",
+                cancel_kb(jid),
+            )
             proc = subprocess.Popen(
-                ["python3", helper, TG_API_ID, TG_API_HASH, BOT_TOKEN, str(chat_id), str(msg_id), dest_path],
+                ["python3", helper, TG_API_ID, TG_API_HASH, BOT_TOKEN, str(chat_id), str(msg_id), tmp_dest],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True,
                 bufsize=1,
+                start_new_session=True,
             )
             job["proc"] = proc
             last_edit = 0.0
@@ -513,47 +652,56 @@ def download_tg_media_worker(chat_id: str, msg_id: int, file_id: str, file_name:
                 tail_lines = (tail_lines + [line])[-6:]
                 if job["cancelled"]:
                     break
-                if line.startswith("PROG ") and time.time() - last_edit >= 3.0:
-                    last_edit = time.time()
+                if line.startswith("PROG "):
                     _, cur, tot, pct, spd = line.split(" ", 4)
-                    edit_msg(
-                        chat_id,
-                        status_id,
-                        f"⬇️ <b>Downloading Movie / File</b>\n<code>{html.escape(final_name)}</code>\n"
-                        f"• {fmt_bytes(float(cur))} / {fmt_bytes(float(tot))} ({pct}%) | {fmt_bytes(float(spd))}/s",
-                        cancel_kb(jid),
-                    )
+                    prog_line = f"{fmt_bytes(float(cur))} / {fmt_bytes(float(tot))} ({pct}%) | {fmt_bytes(float(spd))}/s"
+                    job["progress"] = prog_line
+                    if time.time() - last_edit >= 3.0:
+                        last_edit = time.time()
+                        push_job_ui(
+                            chat_id,
+                            job,
+                            f"⬇️ <b>Downloading Movie / File</b>\n<code>{html.escape(final_name)}</code>\n• {prog_line}",
+                            cancel_kb(jid),
+                        )
             rc = proc.wait()
             if job["cancelled"]:
-                if os.path.exists(dest_path + ".part"):
-                    os.remove(dest_path + ".part")
-                edit_msg(chat_id, status_id, f"❌ Cancelled: <code>{html.escape(final_name)}</code>")
+                push_job_ui(chat_id, job, f"❌ Cancelled (freed disk space): <code>{html.escape(final_name)}</code>", final=True)
                 return
-            if rc == 0 and os.path.exists(dest_path):
+            if rc == 0 and os.path.exists(tmp_dest):
+                dest_path = unique_path(DOWNLOAD_DIR, final_name)
+                os.replace(tmp_dest, dest_path)
+                final_name = os.path.basename(dest_path)
                 sz = fmt_bytes(os.path.getsize(dest_path))
-                edit_msg(
+                push_job_ui(
                     chat_id,
-                    status_id,
+                    job,
                     f"✅ <b>Saved to SSD Downloads</b>\n• <b>File</b>: <code>{html.escape(final_name)}</code>\n• <b>Size</b>: {sz}\n• <b>Path</b>: <code>{html.escape(dest_path)}</code>",
                     {"inline_keyboard": [[{"text": "📥 View Downloads", "callback_data": "downloads"}, {"text": "⬅️ Menu", "callback_data": "menu"}]]},
+                    final=True,
                 )
             else:
-                edit_msg(chat_id, status_id, f"❌ Large download failed (exit {rc}).\n<pre>{html.escape(chr(10).join(tail_lines))}</pre>")
+                push_job_ui(chat_id, job, f"❌ Large download failed (exit {rc}).\n<pre>{html.escape(chr(10).join(tail_lines))}</pre>", final=True)
         except Exception as exc:
-            edit_msg(chat_id, status_id, f"❌ Large download error: <code>{html.escape(str(exc))}</code>")
+            push_job_ui(chat_id, job, f"❌ Large download error: <code>{html.escape(str(exc))}</code>", final=True)
         finally:
+            stop_job_proc(job)
+            shutil.rmtree(tmp_dir, ignore_errors=True)
             finish_job(jid)
         return
 
     # Standard <= 20 MB Bot API file download
-    jid, job = new_job(final_name)
-    status_id = send_msg(chat_id, f"⬇️ <b>Downloading Telegram File</b>\n<code>{html.escape(final_name)}</code>", cancel_kb(jid))
-    part_path = dest_path + ".part"
+    status_id = send_msg(chat_id, f"⬇️ <b>Downloading Telegram File</b>\n<code>{html.escape(final_name)}</code>")
+    jid, job = new_job(final_name, status_msg_id=status_id)
+    tmp_dir = os.path.join(DOWNLOAD_DIR, f".tmp_{jid}")
+    part_path = os.path.join(tmp_dir, final_name + ".part")
     try:
+        os.makedirs(tmp_dir, exist_ok=True)
+        push_job_ui(chat_id, job, f"⬇️ <b>Downloading Telegram File</b>\n<code>{html.escape(final_name)}</code>", cancel_kb(jid))
         info = tg_call("getFile", {"file_id": file_id})
         if not info or not info.get("ok"):
             desc = (info or {}).get("description", "getFile failed")
-            edit_msg(chat_id, status_id, f"❌ Telegram error: <code>{html.escape(str(desc))}</code>")
+            push_job_ui(chat_id, job, f"❌ Telegram error: <code>{html.escape(str(desc))}</code>", final=True)
             return
         fpath = info["result"]["file_path"]
         total = int(info["result"].get("file_size") or file_size or 0)
@@ -570,28 +718,31 @@ def download_tg_media_worker(chat_id: str, msg_id: int, file_id: str, file_name:
                     break
                 out.write(chunk)
                 got += len(chunk)
-                if time.time() - last_edit >= 3.0 and total > 0:
-                    last_edit = time.time()
+                if total > 0:
                     pct = got / total * 100.0
-                    edit_msg(chat_id, status_id, f"⬇️ <b>Downloading</b>\n<code>{html.escape(final_name)}</code>\n• {fmt_bytes(got)} / {fmt_bytes(total)} ({pct:.1f}%)", cancel_kb(jid))
+                    prog_line = f"{fmt_bytes(got)} / {fmt_bytes(total)} ({pct:.1f}%)"
+                    job["progress"] = prog_line
+                    if time.time() - last_edit >= 3.0:
+                        last_edit = time.time()
+                        push_job_ui(chat_id, job, f"⬇️ <b>Downloading</b>\n<code>{html.escape(final_name)}</code>\n• {prog_line}", cancel_kb(jid))
         if job["cancelled"]:
-            if os.path.exists(part_path):
-                os.remove(part_path)
-            edit_msg(chat_id, status_id, f"❌ Cancelled: <code>{html.escape(final_name)}</code>")
+            push_job_ui(chat_id, job, f"❌ Cancelled (freed disk space): <code>{html.escape(final_name)}</code>", final=True)
             return
+        dest_path = unique_path(DOWNLOAD_DIR, final_name)
         os.replace(part_path, dest_path)
+        final_name = os.path.basename(dest_path)
         sz = fmt_bytes(os.path.getsize(dest_path))
-        edit_msg(
+        push_job_ui(
             chat_id,
-            status_id,
+            job,
             f"✅ <b>Saved to SSD Downloads</b>\n• <b>File</b>: <code>{html.escape(final_name)}</code>\n• <b>Size</b>: {sz}\n• <b>Path</b>: <code>{html.escape(dest_path)}</code>",
             {"inline_keyboard": [[{"text": "📥 View Downloads", "callback_data": "downloads"}, {"text": "⬅️ Menu", "callback_data": "menu"}]]},
+            final=True,
         )
     except Exception as exc:
-        if os.path.exists(part_path):
-            os.remove(part_path)
-        edit_msg(chat_id, status_id, f"❌ Download failed: <code>{html.escape(str(exc))}</code>")
+        push_job_ui(chat_id, job, f"❌ Download failed: <code>{html.escape(str(exc))}</code>", final=True)
     finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
         finish_job(jid)
 
 
@@ -612,14 +763,19 @@ def render_downloads() -> tuple[str, dict]:
     if active:
         lines.extend(["", "<b>Active Downloads</b>"])
         for job in active:
-            lines.append(f"⬇️ {html.escape(job['label'][:45])}")
-            btns.append([{"text": f"❌ Cancel {job['label'][:20]}", "callback_data": f"dlcancel:{job['id']}"}])
+            elapsed = int(time.time() - job["started"])
+            prog = html.escape(str(job.get("progress") or "Working..."))
+            lines.append(f"⬇️ <b>{html.escape(job['label'][:42])}</b> ({elapsed}s)\n   <i>{prog}</i>")
+            btns.append([
+                {"text": f"📡 Live ({job['label'][:14]})", "callback_data": f"dlopen:{job['id']}"},
+                {"text": "❌ Cancel", "callback_data": f"dlcancel:{job['id']}"},
+            ])
 
     if mounted and os.path.exists(DOWNLOAD_DIR):
         files = []
         for fn in os.listdir(DOWNLOAD_DIR):
             fp = os.path.join(DOWNLOAD_DIR, fn)
-            if os.path.isfile(fp) and not fn.endswith(".aria2") and not fn.endswith(".part"):
+            if os.path.isfile(fp) and not fn.startswith(".") and not fn.endswith(".aria2") and not fn.endswith(".part") and not fn.endswith(".ytdl"):
                 files.append((os.path.getmtime(fp), fn, os.path.getsize(fp)))
         files.sort(reverse=True)
         lines.extend(["", f"<b>Downloaded Files ({len(files)})</b>"])
@@ -837,19 +993,27 @@ def handle_callback(cb: dict) -> None:
         answer_cb(cb_id)
         body, kb = render_downloads()
         edit_msg(chat_id, msg_id, body, kb)
+    elif data.startswith("dlopen:"):
+        jid = data.split(":", 1)[1]
+        with DL_LOCK:
+            job = ACTIVE_DOWNLOADS.get(jid)
+        if not job:
+            answer_cb(cb_id, "Download already finished")
+        else:
+            with job["lock"]:
+                txt = job.get("text") or f"⬇️ <b>Downloading</b>\n<code>{html.escape(job['label'])}</code>\n• {html.escape(str(job.get('progress') or 'Working...'))}"
+                new_id = send_msg(chat_id, txt, cancel_kb(jid))
+                if new_id:
+                    job["status_msg_id"] = new_id
+            answer_cb(cb_id, "Live progress reopened")
     elif data.startswith("dlcancel:"):
         jid = data.split(":", 1)[1]
         with DL_LOCK:
             job = ACTIVE_DOWNLOADS.get(jid)
         if job:
             job["cancelled"] = True
-            proc = job.get("proc")
-            if proc:
-                try:
-                    proc.terminate()
-                except Exception:
-                    pass
-            answer_cb(cb_id, "Cancelling...")
+            threading.Thread(target=stop_job_proc, args=(job,), daemon=True).start()
+            answer_cb(cb_id, "Cancelling & cleaning up...")
         else:
             answer_cb(cb_id, "Download already finished")
     elif data == "ssd":
@@ -986,6 +1150,7 @@ def main() -> None:
         raise SystemExit(1)
 
     print(f"[INFO] Starting Pi Telegram Bot for chat_id={ALLOWED_CHAT_ID}", flush=True)
+    cleanup_stale_temps(DOWNLOAD_DIR)
     send_boot_alert()
 
     t = threading.Thread(target=monitor_loop, daemon=True)
