@@ -36,7 +36,7 @@ The script automatically elevates with `sudo` and prompts you step-by-step with 
 - **Homepage + Glances** (`:3000` / `:61208`) — Glassmorphic dashboard with automatic hostname/IP link rewriting (works over LAN IP, `.local`, and Tailscale)
 
 ### 4. System Administration, Alerts & Remote Access
-- **Telegram Control & Alert Bot** — Zero-dependency Python bot with inline buttons for live system stats (CPU, temp, RAM, disks, IPs), Docker container status/restart, SSD heal/eject, confirmed reboot/shutdown, plus automatic boot, thermal, low-disk, container-stop, and SSD alerts
+- **Telegram Control, Alert & Downloader Bot** — Python bot with inline buttons for live system stats (CPU, temp, RAM, disks, IPs), Docker container status/restart, SSD heal/eject, confirmed reboot/shutdown, automatic boot/thermal/disk/container/SSD alerts, plus an SSD **Downloader** (`aria2c` direct links, `yt-dlp` video links, Telegram files <=20 MB out-of-the-box, and up to **2 GB** Telegram movie files when optional `TG_API_ID` & `TG_API_HASH` from `my.telegram.org` are set) saving cleanly into `${SSD_MOUNT}/Downloads` (separate from music albums)
 - **Cockpit** (`:9090`) — Web-based Linux administration console
 - **Tailscale** — Mesh VPN
 - **Raspberry Pi Connect Lite** — Headless remote shell

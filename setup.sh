@@ -324,14 +324,20 @@ DO_RPI_CONNECT=false
 DO_TELEGRAM_BOT=false
 TG_BOT_TOKEN=""
 TG_CHAT_ID=""
+TG_API_ID=""
+TG_API_HASH=""
 
 ask_yn "Install Cockpit (web Linux system console on port 9090)?" "Y" && DO_COCKPIT=true
 ask_yn "Install Tailscale (mesh VPN for remote access)?" "N" && DO_TAILSCALE=true
 ask_yn "Install Raspberry Pi Connect Lite (headless remote terminal)?" "N" && DO_RPI_CONNECT=true
-if ask_yn "Install Telegram Control & Alert Bot (stats, alerts, reboot/shutdown, SSD tools)?" "N"; then
+if ask_yn "Install Telegram Control, Alert & Downloader Bot (stats, alerts, reboot, SSD link/movie downloader)?" "N"; then
     DO_TELEGRAM_BOT=true
     TG_BOT_TOKEN="$(ask_secret "  Telegram Bot Token (from @BotFather, or Enter to configure later)")"
     TG_CHAT_ID="$(ask_input "  Your numeric Telegram User ID (from @userinfobot, or Enter for later)" "")"
+    TG_API_ID="$(ask_input "  Optional Telegram API ID (my.telegram.org for >20MB/2GB movie downloads, or Enter to skip)" "")"
+    if [[ -n "$TG_API_ID" ]]; then
+        TG_API_HASH="$(ask_secret "  Telegram API Hash (from my.telegram.org)")"
+    fi
 fi
 
 # ------------------------------------------------------------------------------
@@ -1002,20 +1008,34 @@ if $DO_RPI_CONNECT; then
 fi
 
 if $DO_TELEGRAM_BOT; then
-    section "Installing Telegram Control & Alert Bot"
+    section "Installing Telegram Control, Alert & Downloader Bot"
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq aria2 yt-dlp python3-telethon >/dev/null || log_warn "Optional downloader packages (aria2/yt-dlp/python3-telethon) failed to install cleanly."
     BOT_DIR="${TARGET_HOME}/pi-telegram-bot"
     mkdir -p "$BOT_DIR"
-    if [[ -f "${SCRIPT_DIR}/assets/telegram-bot/bot.py" ]]; then
-        cp "${SCRIPT_DIR}/assets/telegram-bot/bot.py" "${BOT_DIR}/bot.py"
-        chmod +x "${BOT_DIR}/bot.py"
+    for bf in bot.py telethon_dl.py; do
+        if [[ -f "${SCRIPT_DIR}/assets/telegram-bot/${bf}" ]]; then
+            cp "${SCRIPT_DIR}/assets/telegram-bot/${bf}" "${BOT_DIR}/${bf}"
+            chmod +x "${BOT_DIR}/${bf}"
+        else
+            log_warn "Missing ${SCRIPT_DIR}/assets/telegram-bot/${bf}; copy ${bf} manually."
+        fi
+    done
+
+    if $HAS_SSD; then
+        TG_DL_DIR="${SSD_MOUNT%/}/Downloads"
     else
-        log_warn "Missing ${SCRIPT_DIR}/assets/telegram-bot/bot.py; copy bot.py manually."
+        TG_DL_DIR="${TARGET_HOME}/Downloads"
     fi
+    mkdir -p "$TG_DL_DIR" 2>/dev/null || true
+    chown "${TARGET_USER}:${TARGET_GROUP}" "$TG_DL_DIR" 2>/dev/null || true
 
     cat > "${BOT_DIR}/.env" << EOF
 BOT_TOKEN=${TG_BOT_TOKEN}
 ALLOWED_CHAT_ID=${TG_CHAT_ID}
 SSD_MOUNT=${SSD_MOUNT}
+DOWNLOAD_DIR=${TG_DL_DIR}
+TG_API_ID=${TG_API_ID}
+TG_API_HASH=${TG_API_HASH}
 TEMP_ALERT_C=78
 DISK_ALERT_PCT=90
 EOF
@@ -1627,7 +1647,7 @@ fi
 if $DO_COCKPIT;         then echo "  • Cockpit             : Enabled (system admin console)"; fi
 if $DO_TAILSCALE;       then echo "  • Tailscale VPN       : Installed${TS_IP:+ (IP: ${TS_IP})}"; fi
 if $DO_RPI_CONNECT;     then echo "  • Pi Connect Lite     : Installed (headless remote access)"; fi
-if $DO_TELEGRAM_BOT;    then echo "  • Telegram Bot        : Installed (pi-telegram-bot.service -> ${TARGET_HOME}/pi-telegram-bot)"; fi
+if $DO_TELEGRAM_BOT;    then echo "  • Telegram Bot        : Installed (pi-telegram-bot.service -> ${TARGET_HOME}/pi-telegram-bot, downloads -> ${TG_DL_DIR:-${SSD_MOUNT}/Downloads})"; fi
 
 echo -e "\n${BOLD}[2] Storage & Media Path${NC}"
 echo "  • Media directory     : ${MEDIA_DIR}"

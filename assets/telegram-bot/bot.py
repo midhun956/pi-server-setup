@@ -2,12 +2,15 @@
 """
 Raspberry Pi Homelab Telegram Bot
 Provides interactive inline menus for system stats, Docker containers,
-SSD self-healing/eject tools, safe power controls, and automated alerts.
-Zero external Python dependencies (stdlib only).
+SSD self-healing/eject tools, safe power controls, automated alerts,
+and direct link / Telegram file downloading to a dedicated SSD Downloads folder.
 """
 
+import html
 import json
+import mimetypes
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -39,9 +42,27 @@ CFG = load_env(ENV_PATH)
 BOT_TOKEN = os.environ.get("BOT_TOKEN") or CFG.get("BOT_TOKEN", "")
 ALLOWED_CHAT_ID = str(os.environ.get("ALLOWED_CHAT_ID") or CFG.get("ALLOWED_CHAT_ID", "")).strip()
 SSD_MOUNT = os.environ.get("SSD_MOUNT") or CFG.get("SSD_MOUNT", "/mnt/music")
+DOWNLOAD_DIR = (
+    os.environ.get("DOWNLOAD_DIR")
+    or CFG.get("DOWNLOAD_DIR")
+    or (os.path.join(SSD_MOUNT, "Downloads") if SSD_MOUNT else os.path.expanduser("~/Downloads"))
+)
+TG_API_ID = (os.environ.get("TG_API_ID") or CFG.get("TG_API_ID", "")).strip()
+TG_API_HASH = (os.environ.get("TG_API_HASH") or CFG.get("TG_API_HASH", "")).strip()
 TEMP_ALERT_C = float(os.environ.get("TEMP_ALERT_C") or CFG.get("TEMP_ALERT_C", "78"))
 DISK_ALERT_PCT = float(os.environ.get("DISK_ALERT_PCT") or CFG.get("DISK_ALERT_PCT", "90"))
 API_BASE = f"https://api.telegram.org/bot{BOT_TOKEN}"
+
+DIRECT_EXTS = {
+    ".mkv", ".mp4", ".avi", ".mov", ".webm", ".m4v", ".ts",
+    ".mp3", ".flac", ".wav", ".m4a", ".ogg", ".opus", ".aac",
+    ".zip", ".rar", ".7z", ".tar", ".gz", ".xz", ".bz2",
+    ".iso", ".img", ".bin", ".apk", ".deb", ".exe", ".dmg", ".pdf",
+}
+
+ACTIVE_DOWNLOADS: dict[str, dict] = {}
+DL_LOCK = threading.Lock()
+DL_SEQ = 0
 
 
 def run_cmd(cmd: list[str], timeout: int = 10) -> tuple[int, str]:
@@ -71,7 +92,7 @@ def tg_call(method: str, payload: dict, timeout: int = 35) -> dict | None:
         return None
 
 
-def send_msg(chat_id: str | int, text: str, reply_markup: dict | None = None) -> None:
+def send_msg(chat_id: str | int, text: str, reply_markup: dict | None = None) -> int | None:
     payload: dict = {
         "chat_id": chat_id,
         "text": text,
@@ -80,10 +101,16 @@ def send_msg(chat_id: str | int, text: str, reply_markup: dict | None = None) ->
     }
     if reply_markup:
         payload["reply_markup"] = reply_markup
-    tg_call("sendMessage", payload)
+    res = tg_call("sendMessage", payload)
+    if res and res.get("ok"):
+        return (res.get("result") or {}).get("message_id")
+    return None
 
 
-def edit_msg(chat_id: str | int, message_id: int, text: str, reply_markup: dict | None = None) -> None:
+def edit_msg(chat_id: str | int, message_id: int | None, text: str, reply_markup: dict | None = None) -> None:
+    if not message_id:
+        send_msg(chat_id, text, reply_markup)
+        return
     payload: dict = {
         "chat_id": chat_id,
         "message_id": message_id,
@@ -95,11 +122,21 @@ def edit_msg(chat_id: str | int, message_id: int, text: str, reply_markup: dict 
         payload["reply_markup"] = reply_markup
     res = tg_call("editMessageText", payload)
     if not res or not res.get("ok"):
+        if res and "message is not modified" in str(res.get("description", "")).lower():
+            return
         send_msg(chat_id, text, reply_markup)
 
 
 def answer_cb(cb_id: str, text: str = "", alert: bool = False) -> None:
     tg_call("answerCallbackQuery", {"callback_query_id": cb_id, "text": text, "show_alert": alert})
+
+
+def fmt_bytes(n: float) -> str:
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024.0 or unit == "TB":
+            return f"{n:.1f} {unit}" if unit != "B" else f"{int(n)} B"
+        n /= 1024.0
+    return f"{n:.1f} TB"
 
 
 def read_cpu_percent() -> float:
@@ -189,6 +226,7 @@ def main_menu_kb() -> dict:
             {"text": "🐳 Containers", "callback_data": "docker"},
         ],
         [
+            {"text": "📥 Downloads", "callback_data": "downloads"},
             {"text": "🌐 Network & URLs", "callback_data": "net"},
         ],
         [
@@ -197,8 +235,406 @@ def main_menu_kb() -> dict:
         ],
     ]
     if is_ssd_configured():
-        rows[1].insert(0, {"text": "💾 SSD Tools", "callback_data": "ssd"})
+        rows.insert(2, [{"text": "💾 SSD Tools", "callback_data": "ssd"}])
     return {"inline_keyboard": rows}
+
+
+def sanitize_filename(name: str, fallback: str = "download.bin") -> str:
+    base = os.path.basename(name or "").strip()
+    base = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', "_", base)
+    base = re.sub(r"\s+", " ", base).strip(" .")
+    if not base:
+        base = fallback
+    if len(base) > 180:
+        stem, ext = os.path.splitext(base)
+        base = stem[: 180 - len(ext)] + ext
+    return base
+
+
+def unique_path(directory: str, filename: str) -> str:
+    safe = sanitize_filename(filename)
+    candidate = os.path.join(directory, safe)
+    if not os.path.exists(candidate):
+        return candidate
+    stem, ext = os.path.splitext(safe)
+    n = 1
+    while True:
+        cand = os.path.join(directory, f"{stem} ({n}){ext}")
+        if not os.path.exists(cand):
+            return cand
+        n += 1
+
+
+def ensure_download_ready(needed_bytes: int = 0) -> tuple[bool, str]:
+    if SSD_MOUNT and DOWNLOAD_DIR.startswith(SSD_MOUNT) and not os.path.ismount(SSD_MOUNT):
+        return False, f"🔴 External SSD is <b>not mounted</b> at <code>{SSD_MOUNT}</code>.\nPlug in the SSD or tap SSD Tools -> Force Heal first."
+    os.makedirs(DOWNLOAD_DIR, exist_ok=True)
+    if needed_bytes > 0:
+        free = shutil.disk_usage(DOWNLOAD_DIR).free
+        if free < needed_bytes + 100 * 1024 * 1024:
+            return False, f"🔴 Not enough free space in <code>{DOWNLOAD_DIR}</code>.\nNeed {fmt_bytes(needed_bytes)}, free {fmt_bytes(free)}."
+    return True, ""
+
+
+def new_job(label: str) -> tuple[str, dict]:
+    global DL_SEQ
+    with DL_LOCK:
+        DL_SEQ += 1
+        jid = str(DL_SEQ)
+        job = {"id": jid, "label": label, "proc": None, "cancelled": False, "started": time.time()}
+        ACTIVE_DOWNLOADS[jid] = job
+        return jid, job
+
+
+def finish_job(jid: str) -> None:
+    with DL_LOCK:
+        ACTIVE_DOWNLOADS.pop(jid, None)
+
+
+def cancel_kb(jid: str) -> dict:
+    return {"inline_keyboard": [[{"text": "❌ Cancel Download", "callback_data": f"dlcancel:{jid}"}]]}
+
+
+def probe_url(url: str) -> tuple[str | None, str | None]:
+    """Return (content_type, suggested_filename) using HEAD or 1-byte GET."""
+    headers = {"User-Agent": "Mozilla/5.0"}
+    for method, extra in (("HEAD", {}), ("GET", {"Range": "bytes=0-0"})):
+        req = urllib.request.Request(url, headers={**headers, **extra}, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                ctype = (resp.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+                cdisp = resp.headers.get("Content-Disposition") or ""
+                fname = None
+                m_star = re.search(r"filename\*\s*=\s*(?:UTF-8''|utf-8'')([^;]+)", cdisp)
+                m_plain = re.search(r'filename\s*=\s*"?([^";]+)"?', cdisp)
+                if m_star:
+                    fname = urllib.parse.unquote(m_star.group(1).strip())
+                elif m_plain:
+                    fname = m_plain.group(1).strip()
+                if not fname:
+                    path_name = urllib.parse.unquote(os.path.basename(urllib.parse.urlparse(resp.geturl()).path))
+                    if path_name:
+                        fname = path_name
+                return ctype, fname
+        except urllib.error.HTTPError as e:
+            if method == "HEAD" and e.code in (403, 405, 501):
+                continue
+            break
+        except Exception:
+            break
+    path_name = urllib.parse.unquote(os.path.basename(urllib.parse.urlparse(url).path))
+    return None, (path_name or None)
+
+
+def is_direct_file_url(url: str, ctype: str | None, fname: str | None) -> bool:
+    ext = os.path.splitext((fname or urllib.parse.urlparse(url).path).lower())[1]
+    if ext in DIRECT_EXTS:
+        return True
+    if ctype and ctype != "text/html" and not ctype.startswith("text/"):
+        return True
+    if not ctype and ext:
+        return True
+    return False
+
+
+def download_url_worker(chat_id: str, url: str) -> None:
+    ok, err = ensure_download_ready()
+    if not ok:
+        send_msg(chat_id, err)
+        return
+
+    status_id = send_msg(chat_id, f"🔍 Checking link...\n<code>{html.escape(url[:200])}</code>")
+    ctype, probed_name = probe_url(url)
+    direct = is_direct_file_url(url, ctype, probed_name)
+    jid, job = new_job(probed_name or url[:50])
+
+    try:
+        if direct and shutil.which("aria2c"):
+            safe_name = sanitize_filename(probed_name or "downloaded_file")
+            dest_path = unique_path(DOWNLOAD_DIR, safe_name)
+            final_name = os.path.basename(dest_path)
+            job["label"] = final_name
+            edit_msg(chat_id, status_id, f"⬇️ <b>Downloading File</b>\n<code>{html.escape(final_name)}</code>", cancel_kb(jid))
+
+            cmd = [
+                "aria2c",
+                "--user-agent=Mozilla/5.0",
+                "--summary-interval=2",
+                "--console-log-level=notice",
+                "--allow-overwrite=false",
+                "--auto-file-renaming=true",
+                "-x", "4", "-s", "4", "-k", "1M", "-c",
+                "-d", DOWNLOAD_DIR,
+                "-o", final_name,
+                url,
+            ]
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            job["proc"] = proc
+            last_edit = 0.0
+            tail_lines: list[str] = []
+
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                tail_lines = (tail_lines + [line])[-8:]
+                if job["cancelled"]:
+                    break
+                m = re.search(r"([0-9.]+[A-Za-z]+/[0-9.]+[A-Za-z]+\(\d+%\)).*?(DL:[0-9.]+[A-Za-z]+).*?(ETA:[^\s\]]+)?", line)
+                if m and time.time() - last_edit >= 3.0:
+                    last_edit = time.time()
+                    eta = f" | {m.group(3)}" if m.group(3) else ""
+                    edit_msg(
+                        chat_id,
+                        status_id,
+                        f"⬇️ <b>Downloading</b>\n<code>{html.escape(final_name)}</code>\n• {m.group(1)} | {m.group(2)}/s{eta}",
+                        cancel_kb(jid),
+                    )
+            rc = proc.wait()
+            if job["cancelled"]:
+                for p in (dest_path, dest_path + ".aria2"):
+                    if os.path.exists(p):
+                        os.remove(p)
+                edit_msg(chat_id, status_id, f"❌ Cancelled download: <code>{html.escape(final_name)}</code>")
+                return
+            if rc == 0 and os.path.exists(dest_path):
+                sz = fmt_bytes(os.path.getsize(dest_path))
+                edit_msg(
+                    chat_id,
+                    status_id,
+                    f"✅ <b>Saved to SSD Downloads</b>\n• <b>File</b>: <code>{html.escape(final_name)}</code>\n• <b>Size</b>: {sz}\n• <b>Path</b>: <code>{html.escape(dest_path)}</code>",
+                    {"inline_keyboard": [[{"text": "📥 View Downloads", "callback_data": "downloads"}, {"text": "⬅️ Menu", "callback_data": "menu"}]]},
+                )
+            else:
+                err_txt = "\n".join(tail_lines[-4:])
+                edit_msg(chat_id, status_id, f"❌ Download failed (exit {rc}).\n<pre>{html.escape(err_txt[-500:])}</pre>")
+
+        elif shutil.which("yt-dlp"):
+            edit_msg(chat_id, status_id, f"🎬 <b>Downloading Video / Media</b>\n<code>{html.escape(url[:180])}</code>", cancel_kb(jid))
+            out_tmpl = os.path.join(DOWNLOAD_DIR, "%(title).120B.%(ext)s")
+            cmd = [
+                "yt-dlp",
+                "--newline",
+                "--no-playlist",
+                "--restrict-filenames",
+                "-f", "bv*+ba/b",
+                "--merge-output-format", "mp4",
+                "--print", "after_move:FINAL_PATH:%(filepath)s",
+                "-o", out_tmpl,
+                url,
+            ]
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            job["proc"] = proc
+            last_edit = 0.0
+            final_path = ""
+            tail_lines = []
+
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                if line.startswith("FINAL_PATH:"):
+                    final_path = line.split("FINAL_PATH:", 1)[1].strip()
+                    continue
+                tail_lines = (tail_lines + [line])[-8:]
+                if job["cancelled"]:
+                    break
+                if line.startswith("[download]") and "%" in line and time.time() - last_edit >= 3.0:
+                    last_edit = time.time()
+                    edit_msg(chat_id, status_id, f"🎬 <b>Downloading</b>\n<code>{html.escape(line)}</code>", cancel_kb(jid))
+
+            rc = proc.wait()
+            if job["cancelled"]:
+                edit_msg(chat_id, status_id, "❌ Video download cancelled.")
+                return
+            if rc == 0 and final_path and os.path.exists(final_path):
+                sz = fmt_bytes(os.path.getsize(final_path))
+                edit_msg(
+                    chat_id,
+                    status_id,
+                    f"✅ <b>Saved to SSD Downloads</b>\n• <b>File</b>: <code>{html.escape(os.path.basename(final_path))}</code>\n• <b>Size</b>: {sz}\n• <b>Path</b>: <code>{html.escape(final_path)}</code>",
+                    {"inline_keyboard": [[{"text": "📥 View Downloads", "callback_data": "downloads"}, {"text": "⬅️ Menu", "callback_data": "menu"}]]},
+                )
+            else:
+                err_txt = "\n".join(tail_lines[-4:])
+                edit_msg(chat_id, status_id, f"❌ Video download failed (exit {rc}).\n<pre>{html.escape(err_txt[-500:])}</pre>")
+        else:
+            edit_msg(chat_id, status_id, "❌ Neither `aria2c` nor `yt-dlp` is installed on the Pi.")
+    except Exception as exc:
+        edit_msg(chat_id, status_id, f"❌ Download error: <code>{html.escape(str(exc))}</code>")
+    finally:
+        finish_job(jid)
+
+
+def download_tg_media_worker(chat_id: str, msg_id: int, file_id: str, file_name: str, file_size: int) -> None:
+    ok, err = ensure_download_ready(file_size)
+    if not ok:
+        send_msg(chat_id, err)
+        return
+
+    dest_path = unique_path(DOWNLOAD_DIR, file_name)
+    final_name = os.path.basename(dest_path)
+
+    # Large Telegram files (>20 MB) require MTProto (Telethon)
+    if file_size > 20 * 1024 * 1024:
+        if not (TG_API_ID and TG_API_HASH):
+            send_msg(
+                chat_id,
+                f"⚠️ <b>{html.escape(final_name)}</b> is <b>{fmt_bytes(file_size)}</b>.\n\n"
+                "Telegram's standard Bot API limits downloads to <b>20 MB</b>. "
+                "To download large Telegram movie files (up to <b>2 GB</b>), add your free API credentials from "
+                "<code>https://my.telegram.org</code> into <code>/home/pi/pi-telegram-bot/.env</code>:\n"
+                "<pre>TG_API_ID=12345678\nTG_API_HASH=your_api_hash</pre>\n"
+                "Then run: <code>sudo systemctl restart pi-telegram-bot</code>",
+            )
+            return
+
+        jid, job = new_job(final_name)
+        status_id = send_msg(chat_id, f"⬇️ <b>Downloading Large Telegram File</b>\n<code>{html.escape(final_name)}</code> ({fmt_bytes(file_size)})", cancel_kb(jid))
+        helper = os.path.join(os.path.dirname(os.path.abspath(__file__)), "telethon_dl.py")
+        try:
+            proc = subprocess.Popen(
+                ["python3", helper, TG_API_ID, TG_API_HASH, BOT_TOKEN, str(chat_id), str(msg_id), dest_path],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            job["proc"] = proc
+            last_edit = 0.0
+            tail_lines: list[str] = []
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                line = line.strip()
+                if not line:
+                    continue
+                tail_lines = (tail_lines + [line])[-6:]
+                if job["cancelled"]:
+                    break
+                if line.startswith("PROG ") and time.time() - last_edit >= 3.0:
+                    last_edit = time.time()
+                    _, cur, tot, pct, spd = line.split(" ", 4)
+                    edit_msg(
+                        chat_id,
+                        status_id,
+                        f"⬇️ <b>Downloading Movie / File</b>\n<code>{html.escape(final_name)}</code>\n"
+                        f"• {fmt_bytes(float(cur))} / {fmt_bytes(float(tot))} ({pct}%) | {fmt_bytes(float(spd))}/s",
+                        cancel_kb(jid),
+                    )
+            rc = proc.wait()
+            if job["cancelled"]:
+                if os.path.exists(dest_path + ".part"):
+                    os.remove(dest_path + ".part")
+                edit_msg(chat_id, status_id, f"❌ Cancelled: <code>{html.escape(final_name)}</code>")
+                return
+            if rc == 0 and os.path.exists(dest_path):
+                sz = fmt_bytes(os.path.getsize(dest_path))
+                edit_msg(
+                    chat_id,
+                    status_id,
+                    f"✅ <b>Saved to SSD Downloads</b>\n• <b>File</b>: <code>{html.escape(final_name)}</code>\n• <b>Size</b>: {sz}\n• <b>Path</b>: <code>{html.escape(dest_path)}</code>",
+                    {"inline_keyboard": [[{"text": "📥 View Downloads", "callback_data": "downloads"}, {"text": "⬅️ Menu", "callback_data": "menu"}]]},
+                )
+            else:
+                edit_msg(chat_id, status_id, f"❌ Large download failed (exit {rc}).\n<pre>{html.escape(chr(10).join(tail_lines))}</pre>")
+        except Exception as exc:
+            edit_msg(chat_id, status_id, f"❌ Large download error: <code>{html.escape(str(exc))}</code>")
+        finally:
+            finish_job(jid)
+        return
+
+    # Standard <= 20 MB Bot API file download
+    jid, job = new_job(final_name)
+    status_id = send_msg(chat_id, f"⬇️ <b>Downloading Telegram File</b>\n<code>{html.escape(final_name)}</code>", cancel_kb(jid))
+    part_path = dest_path + ".part"
+    try:
+        info = tg_call("getFile", {"file_id": file_id})
+        if not info or not info.get("ok"):
+            desc = (info or {}).get("description", "getFile failed")
+            edit_msg(chat_id, status_id, f"❌ Telegram error: <code>{html.escape(str(desc))}</code>")
+            return
+        fpath = info["result"]["file_path"]
+        total = int(info["result"].get("file_size") or file_size or 0)
+        file_url = f"https://api.telegram.org/file/bot{BOT_TOKEN}/{fpath}"
+        req = urllib.request.Request(file_url, headers={"User-Agent": "PiBot/1.0"})
+        got = 0
+        last_edit = 0.0
+        with urllib.request.urlopen(req, timeout=60) as resp, open(part_path, "wb") as out:
+            while True:
+                if job["cancelled"]:
+                    break
+                chunk = resp.read(256 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+                got += len(chunk)
+                if time.time() - last_edit >= 3.0 and total > 0:
+                    last_edit = time.time()
+                    pct = got / total * 100.0
+                    edit_msg(chat_id, status_id, f"⬇️ <b>Downloading</b>\n<code>{html.escape(final_name)}</code>\n• {fmt_bytes(got)} / {fmt_bytes(total)} ({pct:.1f}%)", cancel_kb(jid))
+        if job["cancelled"]:
+            if os.path.exists(part_path):
+                os.remove(part_path)
+            edit_msg(chat_id, status_id, f"❌ Cancelled: <code>{html.escape(final_name)}</code>")
+            return
+        os.replace(part_path, dest_path)
+        sz = fmt_bytes(os.path.getsize(dest_path))
+        edit_msg(
+            chat_id,
+            status_id,
+            f"✅ <b>Saved to SSD Downloads</b>\n• <b>File</b>: <code>{html.escape(final_name)}</code>\n• <b>Size</b>: {sz}\n• <b>Path</b>: <code>{html.escape(dest_path)}</code>",
+            {"inline_keyboard": [[{"text": "📥 View Downloads", "callback_data": "downloads"}, {"text": "⬅️ Menu", "callback_data": "menu"}]]},
+        )
+    except Exception as exc:
+        if os.path.exists(part_path):
+            os.remove(part_path)
+        edit_msg(chat_id, status_id, f"❌ Download failed: <code>{html.escape(str(exc))}</code>")
+    finally:
+        finish_job(jid)
+
+
+def render_downloads() -> tuple[str, dict]:
+    mounted = (not SSD_MOUNT) or (not DOWNLOAD_DIR.startswith(SSD_MOUNT)) or os.path.ismount(SSD_MOUNT)
+    lines = [
+        "📥 <b>SSD Downloader</b>",
+        f"• <b>Folder</b>: <code>{html.escape(DOWNLOAD_DIR)}</code>",
+        f"• <b>SSD Status</b>: {'🟢 Ready' if mounted else '🔴 Unmounted'}",
+    ]
+    if mounted and os.path.exists(DOWNLOAD_DIR):
+        free = shutil.disk_usage(DOWNLOAD_DIR).free
+        lines.append(f"• <b>Free Space</b>: {fmt_bytes(free)}")
+
+    btns = []
+    with DL_LOCK:
+        active = list(ACTIVE_DOWNLOADS.values())
+    if active:
+        lines.extend(["", "<b>Active Downloads</b>"])
+        for job in active:
+            lines.append(f"⬇️ {html.escape(job['label'][:45])}")
+            btns.append([{"text": f"❌ Cancel {job['label'][:20]}", "callback_data": f"dlcancel:{job['id']}"}])
+
+    if mounted and os.path.exists(DOWNLOAD_DIR):
+        files = []
+        for fn in os.listdir(DOWNLOAD_DIR):
+            fp = os.path.join(DOWNLOAD_DIR, fn)
+            if os.path.isfile(fp) and not fn.endswith(".aria2") and not fn.endswith(".part"):
+                files.append((os.path.getmtime(fp), fn, os.path.getsize(fp)))
+        files.sort(reverse=True)
+        lines.extend(["", f"<b>Downloaded Files ({len(files)})</b>"])
+        if not files:
+            lines.append("<i>Empty — send any file link or forward a video/document here to download it.</i>")
+        else:
+            for _, fn, sz in files[:10]:
+                lines.append(f"• <code>{html.escape(fn[:45])}</code> ({fmt_bytes(sz)})")
+            if len(files) > 10:
+                lines.append(f"<i>...and {len(files) - 10} more</i>")
+
+    mt_note = "2 GB enabled ✅" if (TG_API_ID and TG_API_HASH) else "20 MB cap (add TG_API_ID/HASH for 2 GB)"
+    lines.extend(["", f"<i>Send any http/https link or Telegram file anytime.\nLarge Telegram movies: {mt_note}</i>"])
+    btns.append([{"text": "🔄 Refresh", "callback_data": "downloads"}, {"text": "⬅️ Menu", "callback_data": "menu"}])
+    return "\n".join(lines), {"inline_keyboard": btns}
 
 
 def render_stats() -> str:
@@ -269,13 +705,13 @@ def render_ssd() -> tuple[str, dict]:
     _, tail_log = run_cmd(["tail", "-n", "5", "/var/log/ssd-self-healing.log"])
     ejected_note = "\n⚠️ Safe-eject marker active" if os.path.exists(EJECT_FLAG) else ""
     lines = [
-        f"💾 <b>External SSD Status</b>",
+        "💾 <b>External SSD Status</b>",
         "",
         f"• <b>Status</b>: {'🟢 Mounted' if mounted else '🔴 Unmounted'}{ejected_note}",
         ssd_txt,
     ]
     if tail_log:
-        lines.extend(["", "<b>Recent Self-Heal Log</b>", f"<pre>{tail_log[-800:]}</pre>"])
+        lines.extend(["", "<b>Recent Self-Heal Log</b>", f"<pre>{html.escape(tail_log[-800:])}</pre>"])
     kb = {
         "inline_keyboard": [
             [
@@ -310,14 +746,49 @@ def render_net() -> str:
     return "\n".join(lines)
 
 
-def handle_text(chat_id: str, text: str) -> None:
-    cmd = text.strip().split()[0].lower()
+def handle_message(chat_id: str, m: dict) -> None:
+    media = m.get("document") or m.get("video") or m.get("audio") or m.get("voice")
+    if media:
+        file_id = media["file_id"]
+        file_size = int(media.get("file_size") or 0)
+        fname = media.get("file_name")
+        if not fname:
+            ext = mimetypes.guess_extension(media.get("mime_type") or "") or (".mp4" if m.get("video") else ".bin")
+            fname = f"telegram_{m.get('message_id', int(time.time()))}{ext}"
+        threading.Thread(
+            target=download_tg_media_worker,
+            args=(chat_id, m["message_id"], file_id, fname, file_size),
+            daemon=True,
+        ).start()
+        return
+
+    text = (m.get("text") or m.get("caption") or "").strip()
+    if not text:
+        return
+
+    url_match = re.search(r"(https?://[^\s<>\"']+)", text)
+    if text.lower().startswith("/dl ") and url_match:
+        threading.Thread(target=download_url_worker, args=(chat_id, url_match.group(1)), daemon=True).start()
+        return
+    if not text.startswith("/") and url_match:
+        threading.Thread(target=download_url_worker, args=(chat_id, url_match.group(1)), daemon=True).start()
+        return
+
+    cmd = text.split()[0].lower()
     if cmd in ("/start", "/menu", "/help"):
-        send_msg(chat_id, f"🍓 <b>{socket.gethostname()} Control Panel</b>\nChoose an action:", main_menu_kb())
+        send_msg(
+            chat_id,
+            f"🍓 <b>{socket.gethostname()} Control Panel</b>\n"
+            "Tap a button below, or send any <b>link / file</b> to download it to <code>/mnt/music/Downloads</code>:",
+            main_menu_kb(),
+        )
     elif cmd == "/stats":
         send_msg(chat_id, render_stats(), {"inline_keyboard": [[{"text": "🔄 Refresh", "callback_data": "stats"}, {"text": "⬅️ Menu", "callback_data": "menu"}]]})
     elif cmd == "/docker":
         body, kb = render_docker()
+        send_msg(chat_id, body, kb)
+    elif cmd == "/downloads":
+        body, kb = render_downloads()
         send_msg(chat_id, body, kb)
     elif cmd == "/ssd" and is_ssd_configured():
         body, kb = render_ssd()
@@ -331,7 +802,7 @@ def handle_text(chat_id: str, text: str) -> None:
             "inline_keyboard": [[{"text": "✅ Confirm Shutdown", "callback_data": "do_shutdown"}, {"text": "❌ Cancel", "callback_data": "menu"}]]
         })
     else:
-        send_msg(chat_id, "Available commands: /menu, /stats, /docker, /ssd, /reboot, /shutdown", main_menu_kb())
+        send_msg(chat_id, "Commands: /menu, /stats, /docker, /downloads, /ssd, /dl &lt;url&gt;, /reboot, /shutdown", main_menu_kb())
 
 
 def handle_callback(cb: dict) -> None:
@@ -362,6 +833,25 @@ def handle_callback(cb: dict) -> None:
         body, kb = render_docker()
         prefix = f"✅ Restarted <b>{cname}</b>\n\n" if rc == 0 else f"❌ Failed to restart <b>{cname}</b>: {out}\n\n"
         edit_msg(chat_id, msg_id, prefix + body, kb)
+    elif data == "downloads":
+        answer_cb(cb_id)
+        body, kb = render_downloads()
+        edit_msg(chat_id, msg_id, body, kb)
+    elif data.startswith("dlcancel:"):
+        jid = data.split(":", 1)[1]
+        with DL_LOCK:
+            job = ACTIVE_DOWNLOADS.get(jid)
+        if job:
+            job["cancelled"] = True
+            proc = job.get("proc")
+            if proc:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            answer_cb(cb_id, "Cancelling...")
+        else:
+            answer_cb(cb_id, "Download already finished")
     elif data == "ssd":
         answer_cb(cb_id)
         body, kb = render_ssd()
@@ -374,11 +864,11 @@ def handle_callback(cb: dict) -> None:
             pass
         rc, out = run_cmd(["sudo", "-n", "/usr/local/bin/ssd-hotplug-recover.sh", "--force"], timeout=60)
         body, kb = render_ssd()
-        prefix = "✅ SSD heal completed.\n\n" if rc == 0 else f"❌ SSD heal failed:\n<pre>{out[-400:]}</pre>\n\n"
+        prefix = "✅ SSD heal completed.\n\n" if rc == 0 else f"❌ SSD heal failed:\n<pre>{html.escape(out[-400:])}</pre>\n\n"
         edit_msg(chat_id, msg_id, prefix + body, kb)
     elif data == "confirm_eject":
         answer_cb(cb_id)
-        edit_msg(chat_id, msg_id, "⚠️ <b>Safe Eject SSD?</b>\nThis stops containers locking the drive and unmounts <code>/mnt/music</code>.", {
+        edit_msg(chat_id, msg_id, f"⚠️ <b>Safe Eject SSD?</b>\nThis stops containers locking the drive and unmounts <code>{SSD_MOUNT}</code>.", {
             "inline_keyboard": [[{"text": "⏏️ Confirm Eject", "callback_data": "do_eject"}, {"text": "❌ Cancel", "callback_data": "ssd"}]]
         })
     elif data == "do_eject":
@@ -391,7 +881,7 @@ def handle_callback(cb: dict) -> None:
                 "inline_keyboard": [[{"text": "💾 SSD Status", "callback_data": "ssd"}, {"text": "⬅️ Menu", "callback_data": "menu"}]]
             })
         else:
-            edit_msg(chat_id, msg_id, f"❌ Eject failed:\n<pre>{out[-500:]}</pre>", {
+            edit_msg(chat_id, msg_id, f"❌ Eject failed:\n<pre>{html.escape(out[-500:])}</pre>", {
                 "inline_keyboard": [[{"text": "⬅️ Back", "callback_data": "ssd"}]]
             })
     elif data == "net":
@@ -428,7 +918,6 @@ def monitor_loop() -> None:
     while True:
         try:
             now = time.time()
-            # 1. CPU Temperature alert
             temp = read_cpu_temp()
             if temp is not None:
                 if temp >= TEMP_ALERT_C and (not temp_alert_active or now - last_temp_alert > 1800):
@@ -439,7 +928,6 @@ def monitor_loop() -> None:
                     send_msg(ALLOWED_CHAT_ID, f"❄️ <b>CPU Temperature Normal</b>\nTemp dropped to <b>{temp}°C</b>")
                     temp_alert_active = False
 
-            # 2. Disk usage alert
             check_paths = ["/"] + ([SSD_MOUNT] if is_ssd_configured() and os.path.ismount(SSD_MOUNT) else [])
             for path in check_paths:
                 txt, pct = disk_line(path, path)
@@ -447,7 +935,6 @@ def monitor_loop() -> None:
                     send_msg(ALLOWED_CHAT_ID, f"⚠️ <b>Low Disk Space Alert</b>\n{txt}")
                     last_disk_alert[path] = now
 
-            # 3. SSD unexpected unmount alert
             if is_ssd_configured():
                 mounted_now = os.path.ismount(SSD_MOUNT)
                 if ssd_was_mounted and not mounted_now and not os.path.exists(EJECT_FLAG):
@@ -461,7 +948,6 @@ def monitor_loop() -> None:
                         pass
                 ssd_was_mounted = mounted_now
 
-            # 4. Container crash/stop alert (skip when intentionally ejected)
             if not os.path.exists(EJECT_FLAG):
                 current_items = get_containers()
                 if current_items:
@@ -522,9 +1008,7 @@ def main() -> None:
                     if cid != ALLOWED_CHAT_ID:
                         print(f"[WARN] Ignored message from unauthorized chat_id={cid}", flush=True)
                         continue
-                    text = m.get("text") or ""
-                    if text:
-                        handle_text(cid, text)
+                    handle_message(cid, m)
             except Exception as exc:
                 print(f"[WARN] update handling error: {exc}", flush=True)
 
