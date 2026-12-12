@@ -35,7 +35,8 @@ The script automatically elevates with `sudo` and prompts you step-by-step with 
 - **WebDAV (`dufs`)** (`:8085` HTTP / `:8086` HTTPS) — Fast browser & WebDAV file/folder manager and transfer server (auto-generates local CA + SAN TLS cert)
 - **Homepage + Glances** (`:3000` / `:61208`) — Glassmorphic dashboard with automatic hostname/IP link rewriting (works over LAN IP, `.local`, and Tailscale)
 
-### 4. System Administration & Remote Access
+### 4. System Administration, Alerts & Remote Access
+- **Telegram Control & Alert Bot** — Zero-dependency Python bot with inline buttons for live system stats (CPU, temp, RAM, disks, IPs), Docker container status/restart, SSD heal/eject, confirmed reboot/shutdown, plus automatic boot, thermal, low-disk, container-stop, and SSD alerts
 - **Cockpit** (`:9090`) — Web-based Linux administration console
 - **Tailscale** — Mesh VPN
 - **Raspberry Pi Connect Lite** — Headless remote shell

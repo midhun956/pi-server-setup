@@ -321,10 +321,18 @@ section "4. Administration & Remote Access Tools"
 DO_COCKPIT=false
 DO_TAILSCALE=false
 DO_RPI_CONNECT=false
+DO_TELEGRAM_BOT=false
+TG_BOT_TOKEN=""
+TG_CHAT_ID=""
 
 ask_yn "Install Cockpit (web Linux system console on port 9090)?" "Y" && DO_COCKPIT=true
 ask_yn "Install Tailscale (mesh VPN for remote access)?" "N" && DO_TAILSCALE=true
 ask_yn "Install Raspberry Pi Connect Lite (headless remote terminal)?" "N" && DO_RPI_CONNECT=true
+if ask_yn "Install Telegram Control & Alert Bot (stats, alerts, reboot/shutdown, SSD tools)?" "N"; then
+    DO_TELEGRAM_BOT=true
+    TG_BOT_TOKEN="$(ask_secret "  Telegram Bot Token (from @BotFather, or Enter to configure later)")"
+    TG_CHAT_ID="$(ask_input "  Your numeric Telegram User ID (from @userinfobot, or Enter for later)" "")"
+fi
 
 # ------------------------------------------------------------------------------
 # 2. Summary Confirmation
@@ -346,6 +354,7 @@ echo "  Homepage + Glances    : $DO_HOMEPAGE"
 echo "  Cockpit               : $DO_COCKPIT"
 echo "  Tailscale             : $DO_TAILSCALE"
 echo "  Pi Connect Lite       : $DO_RPI_CONNECT"
+echo "  Telegram Control Bot  : $DO_TELEGRAM_BOT"
 echo ""
 
 if ! ask_yn "Proceed with installation?" "Y"; then
@@ -609,12 +618,19 @@ TARGET_UID="${TARGET_UID}"
 TARGET_GID="${TARGET_GID}"
 CONTAINERS="navidrome filebrowser syncthing glances homepage webdav webdav-https"
 LOG_FILE="/var/log/ssd-self-healing.log"
+EJECT_FLAG="/tmp/pi-bot-ssd-eject.flag"
 
 log() {
     local msg="[\$(date '+%Y-%m-%d %H:%M:%S')] \$*"
     echo "\$msg" >> "\$LOG_FILE" 2>/dev/null || true
     echo "\$msg"
     logger -t "\$LOG_TAG" "\$*" 2>/dev/null || true
+}
+
+notify_bot() {
+    if [ -x /usr/local/bin/pi-bot-alert ]; then
+        /usr/local/bin/pi-bot-alert "\$*" 2>/dev/null || true
+    fi
 }
 
 log "=== SSD Event Triggered ==="
@@ -634,6 +650,7 @@ done
 
 if [ ! -b "\$DEV_LINK" ]; then
     log "ERROR: Device with UUID \$UUID not found after 10s. Aborting."
+    notify_bot "🚨 <b>SSD Hotplug Error</b>: Device UUID <code>\$UUID</code> did not settle after 10s."
     exit 1
 fi
 
@@ -644,6 +661,7 @@ CURRENT_MNT_DEV=\$(findmnt -n -o SOURCE "\$MOUNT_POINT" 2>/dev/null || true)
 
 if [ "\$FORCE_RECOVER" = false ] && [ -n "\$CURRENT_MNT_DEV" ]; then
     if [ "\$CURRENT_MNT_DEV" = "\$REAL_DEV" ] && ls "\$MOUNT_POINT" >/dev/null 2>&1; then
+        rm -f "\$EJECT_FLAG" 2>/dev/null || true
         log "SSD is already cleanly mounted at \$MOUNT_POINT. Ensuring containers are running."
         if command -v docker >/dev/null 2>&1; then
             for c in \$CONTAINERS; do
@@ -701,8 +719,11 @@ fi
 
 if ! mountpoint -q "\$MOUNT_POINT"; then
     log "CRITICAL: \$MOUNT_POINT failed to mount! Aborting container restart."
+    notify_bot "🚨 <b>CRITICAL: SSD Mount Failed!</b> <code>\$MOUNT_POINT</code> could not mount (\$REAL_DEV)."
     exit 1
 fi
+
+rm -f "\$EJECT_FLAG" 2>/dev/null || true
 
 if command -v docker >/dev/null 2>&1; then
     log "Restarting Docker containers..."
@@ -715,6 +736,7 @@ if command -v docker >/dev/null 2>&1; then
 fi
 
 log "=== SSD Hotplug Recovery Completed Successfully ==="
+notify_bot "✅ <b>SSD Self-Heal & Mount Complete</b>\n<code>\$REAL_DEV</code> mounted at <code>\$MOUNT_POINT</code> and services restarted."
 exit 0
 EOF
         chmod +x /usr/local/bin/ssd-hotplug-recover.sh
@@ -725,7 +747,9 @@ set -euo pipefail
 
 MOUNT_POINT="${SSD_MOUNT}"
 CONTAINERS="navidrome filebrowser syncthing glances homepage webdav webdav-https"
+EJECT_FLAG="/tmp/pi-bot-ssd-eject.flag"
 
+touch "\$EJECT_FLAG" 2>/dev/null || true
 echo "Preparing SSD at \$MOUNT_POINT for safe removal..."
 
 if command -v docker >/dev/null 2>&1; then
@@ -750,6 +774,9 @@ if mountpoint -q "\$MOUNT_POINT"; then
 fi
 
 sync
+if [ -x /usr/local/bin/pi-bot-alert ]; then
+    /usr/local/bin/pi-bot-alert "⏏️ <b>SSD Safely Ejected</b>\n<code>\$MOUNT_POINT</code> is unmounted and safe to unplug." 2>/dev/null || true
+fi
 echo ""
 echo "[OK] SSD safely unmounted! You can now unplug the drive."
 EOF
@@ -972,6 +999,92 @@ if $DO_RPI_CONNECT; then
     apt-get install -y rpi-connect-lite || apt-get install -y rpi-connect || true
     su - "$TARGET_USER" -c "XDG_RUNTIME_DIR=/run/user/${TARGET_UID} rpi-connect on" >/dev/null 2>&1 || true
     log_ok "Raspberry Pi Connect installed (run 'rpi-connect signin' as $TARGET_USER to link account)."
+fi
+
+if $DO_TELEGRAM_BOT; then
+    section "Installing Telegram Control & Alert Bot"
+    BOT_DIR="${TARGET_HOME}/pi-telegram-bot"
+    mkdir -p "$BOT_DIR"
+    if [[ -f "${SCRIPT_DIR}/assets/telegram-bot/bot.py" ]]; then
+        cp "${SCRIPT_DIR}/assets/telegram-bot/bot.py" "${BOT_DIR}/bot.py"
+        chmod +x "${BOT_DIR}/bot.py"
+    else
+        log_warn "Missing ${SCRIPT_DIR}/assets/telegram-bot/bot.py; copy bot.py manually."
+    fi
+
+    cat > "${BOT_DIR}/.env" << EOF
+BOT_TOKEN=${TG_BOT_TOKEN}
+ALLOWED_CHAT_ID=${TG_CHAT_ID}
+SSD_MOUNT=${SSD_MOUNT}
+TEMP_ALERT_C=78
+DISK_ALERT_PCT=90
+EOF
+    chmod 600 "${BOT_DIR}/.env"
+    chown -R "${TARGET_USER}:${TARGET_GROUP}" "$BOT_DIR"
+
+    cat > /usr/local/bin/pi-bot-alert << EOF
+#!/usr/bin/env python3
+import json, os, sys, urllib.request
+ENV_PATH = "${BOT_DIR}/.env"
+if not os.path.exists(ENV_PATH) or len(sys.argv) < 2:
+    sys.exit(0)
+cfg = {}
+with open(ENV_PATH, "r", encoding="utf-8") as f:
+    for line in f:
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            k, v = line.split("=", 1)
+            cfg[k.strip()] = v.strip().strip('"').strip("'")
+token, chat_id = cfg.get("BOT_TOKEN", ""), cfg.get("ALLOWED_CHAT_ID", "")
+if not token or not chat_id:
+    sys.exit(0)
+req = urllib.request.Request(
+    f"https://api.telegram.org/bot{token}/sendMessage",
+    data=json.dumps({"chat_id": chat_id, "text": " ".join(sys.argv[1:]), "parse_mode": "HTML"}).encode("utf-8"),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+try:
+    urllib.request.urlopen(req, timeout=8)
+except Exception:
+    pass
+EOF
+    chmod +x /usr/local/bin/pi-bot-alert
+
+    cat > /etc/systemd/system/pi-telegram-bot.service << EOF
+[Unit]
+Description=Raspberry Pi Homelab Telegram Bot
+After=network-online.target docker.service
+Wants=network-online.target
+ConditionFileNotEmpty=${BOT_DIR}/.env
+
+[Service]
+Type=simple
+User=${TARGET_USER}
+Group=${TARGET_GROUP}
+WorkingDirectory=${BOT_DIR}
+EnvironmentFile=${BOT_DIR}/.env
+ExecStart=/usr/bin/python3 ${BOT_DIR}/bot.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    cat > /etc/sudoers.d/020_pi-telegram-bot << EOF
+${TARGET_USER} ALL=(ALL) NOPASSWD: /sbin/reboot, /sbin/poweroff, /usr/local/bin/ssd-eject, /usr/local/bin/ssd-hotplug-recover.sh
+EOF
+    chmod 0440 /etc/sudoers.d/020_pi-telegram-bot
+    visudo -c >/dev/null
+    systemctl daemon-reload
+    systemctl enable pi-telegram-bot.service
+    if [[ -n "$TG_BOT_TOKEN" && -n "$TG_CHAT_ID" ]]; then
+        systemctl start pi-telegram-bot.service
+        log_ok "Telegram Control Bot installed and running."
+    else
+        log_warn "Telegram bot installed; fill ${BOT_DIR}/.env and run 'sudo systemctl start pi-telegram-bot'."
+    fi
 fi
 
 TS_IP="$(tailscale ip -4 2>/dev/null || true)"
@@ -1514,6 +1627,7 @@ fi
 if $DO_COCKPIT;         then echo "  • Cockpit             : Enabled (system admin console)"; fi
 if $DO_TAILSCALE;       then echo "  • Tailscale VPN       : Installed${TS_IP:+ (IP: ${TS_IP})}"; fi
 if $DO_RPI_CONNECT;     then echo "  • Pi Connect Lite     : Installed (headless remote access)"; fi
+if $DO_TELEGRAM_BOT;    then echo "  • Telegram Bot        : Installed (pi-telegram-bot.service -> ${TARGET_HOME}/pi-telegram-bot)"; fi
 
 echo -e "\n${BOLD}[2] Storage & Media Path${NC}"
 echo "  • Media directory     : ${MEDIA_DIR}"
@@ -1564,5 +1678,9 @@ if $DO_TAILSCALE && [[ -z "${TS_IP:-}" ]]; then
 fi
 if $DO_RPI_CONNECT; then
     echo "  • Link Pi Connect account   : rpi-connect signin  (run as ${TARGET_USER})"
+fi
+if $DO_TELEGRAM_BOT; then
+    echo "  • Telegram bot logs         : journalctl -u pi-telegram-bot -f"
+    echo "  • Send test Telegram alert  : pi-bot-alert \"Hello from Pi\""
 fi
 echo ""
