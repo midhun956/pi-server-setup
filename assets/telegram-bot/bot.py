@@ -171,11 +171,11 @@ def disk_line(label: str, path: str) -> tuple[str, float]:
 
 
 def get_ips() -> tuple[str, str, str]:
-    _, out = run_cmd(["hostname", "-I"])
-    lan_ip = out.split()[0] if out else "N/A"
-    _, ts_ip = run_cmd(["tailscale", "ip", "-4"])
-    _, ssid = run_cmd(["iwgetid", "-r"])
-    return lan_ip, (ts_ip or "N/A"), (ssid or "N/A")
+    rc_lan, out = run_cmd(["hostname", "-I"])
+    lan_ip = out.split()[0] if (rc_lan == 0 and out) else "N/A"
+    rc_ts, ts_ip = run_cmd(["tailscale", "ip", "-4"])
+    rc_ssid, ssid = run_cmd(["iwgetid", "-r"])
+    return lan_ip, (ts_ip if rc_ts == 0 and ts_ip else "N/A"), (ssid if rc_ssid == 0 and ssid else "N/A")
 
 
 def is_ssd_configured() -> bool:
