@@ -23,6 +23,9 @@ import urllib.request
 
 ENV_PATH = os.environ.get("PI_BOT_ENV", os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 EJECT_FLAG = "/tmp/pi-bot-ssd-eject.flag"
+POWER_STATE_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".power_state.json")
+BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id"
+SHUTDOWN_NOTIFIED = False
 
 
 def load_env(path: str) -> dict[str, str]:
@@ -297,21 +300,25 @@ def ensure_download_ready(needed_bytes: int = 0) -> tuple[bool, str]:
     return True, ""
 
 
-def cleanup_stale_temps(directory: str) -> None:
+def cleanup_stale_temps(directory: str) -> list[str]:
     """Remove leftover partial download folders/files from interrupted runs."""
+    removed: list[str] = []
     if not os.path.isdir(directory):
-        return
+        return removed
     if SSD_MOUNT and directory.startswith(SSD_MOUNT) and not os.path.ismount(SSD_MOUNT):
-        return
+        return removed
     try:
         for entry in os.listdir(directory):
             fp = os.path.join(directory, entry)
             if entry.startswith(".tmp_") and os.path.isdir(fp):
                 shutil.rmtree(fp, ignore_errors=True)
+                removed.append(entry)
             elif os.path.isfile(fp) and (entry.endswith(".aria2") or entry.endswith(".part") or entry.endswith(".ytdl")):
                 os.remove(fp)
+                removed.append(entry)
     except Exception as exc:
         print(f"[WARN] cleanup_stale_temps failed: {exc}", flush=True)
+    return removed
 
 
 def new_job(label: str, status_msg_id: int | None = None) -> tuple[str, dict]:
@@ -930,7 +937,7 @@ def handle_message(chat_id: str, m: dict) -> None:
         threading.Thread(target=download_url_worker, args=(chat_id, url_match.group(1)), daemon=True).start()
         return
 
-    cmd = text.split()[0].lower()
+    cmd = text.split()[0].lower().split("@")[0]
     if cmd in ("/start", "/menu", "/help"):
         send_msg(
             chat_id,
@@ -949,6 +956,8 @@ def handle_message(chat_id: str, m: dict) -> None:
     elif cmd == "/ssd" and is_ssd_configured():
         body, kb = render_ssd()
         send_msg(chat_id, body, kb)
+    elif cmd == "/net":
+        send_msg(chat_id, render_net(), {"inline_keyboard": [[{"text": "🔄 Refresh", "callback_data": "net"}, {"text": "⬅️ Menu", "callback_data": "menu"}]]})
     elif cmd == "/reboot":
         send_msg(chat_id, "⚠️ Are you sure you want to <b>REBOOT</b> the Raspberry Pi?", {
             "inline_keyboard": [[{"text": "✅ Confirm Reboot", "callback_data": "do_reboot"}, {"text": "❌ Cancel", "callback_data": "menu"}]]
@@ -958,7 +967,7 @@ def handle_message(chat_id: str, m: dict) -> None:
             "inline_keyboard": [[{"text": "✅ Confirm Shutdown", "callback_data": "do_shutdown"}, {"text": "❌ Cancel", "callback_data": "menu"}]]
         })
     else:
-        send_msg(chat_id, "Commands: /menu, /stats, /docker, /downloads, /ssd, /dl &lt;url&gt;, /reboot, /shutdown", main_menu_kb())
+        send_msg(chat_id, "Commands: /menu, /stats, /docker, /downloads, /ssd, /net, /dl &lt;url&gt;, /reboot, /shutdown", main_menu_kb())
 
 
 def handle_callback(cb: dict) -> None:
@@ -1057,6 +1066,9 @@ def handle_callback(cb: dict) -> None:
             "inline_keyboard": [[{"text": "✅ Confirm Reboot", "callback_data": "do_reboot"}, {"text": "❌ Cancel", "callback_data": "menu"}]]
         })
     elif data == "do_reboot":
+        global SHUTDOWN_NOTIFIED
+        SHUTDOWN_NOTIFIED = True
+        save_power_state(get_boot_id(), clean_shutdown=True)
         answer_cb(cb_id, "Rebooting now...")
         edit_msg(chat_id, msg_id, "🔄 <b>Rebooting Raspberry Pi now...</b>")
         subprocess.Popen(["sudo", "-n", "/sbin/reboot"])
@@ -1066,22 +1078,177 @@ def handle_callback(cb: dict) -> None:
             "inline_keyboard": [[{"text": "✅ Confirm Shutdown", "callback_data": "do_shutdown"}, {"text": "❌ Cancel", "callback_data": "menu"}]]
         })
     elif data == "do_shutdown":
+        SHUTDOWN_NOTIFIED = True
+        save_power_state(get_boot_id(), clean_shutdown=True)
         answer_cb(cb_id, "Shutting down now...")
         edit_msg(chat_id, msg_id, "⏻ <b>Shutting down Raspberry Pi now...</b>")
         subprocess.Popen(["sudo", "-n", "/sbin/poweroff"])
 
 
+def get_boot_id() -> str:
+    try:
+        with open(BOOT_ID_PATH, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
+def load_power_state() -> dict:
+    try:
+        with open(POWER_STATE_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_power_state(boot_id: str, clean_shutdown: bool, last_alive: float | None = None) -> None:
+    tmp = POWER_STATE_PATH + ".tmp"
+    payload = {
+        "boot_id": boot_id,
+        "clean_shutdown": bool(clean_shutdown),
+        "last_alive": round(last_alive if last_alive is not None else time.time(), 1),
+    }
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f)
+        os.replace(tmp, POWER_STATE_PATH)
+    except Exception as exc:
+        print(f"[WARN] save_power_state failed: {exc}", flush=True)
+
+
+def read_throttled_flags() -> int:
+    rc, out = run_cmd(["vcgencmd", "get_throttled"], timeout=4)
+    if rc == 0 and "=" in out:
+        try:
+            return int(out.split("=", 1)[1].strip(), 16)
+        except ValueError:
+            pass
+    return 0
+
+
+def fmt_duration(seconds: float) -> str:
+    secs = max(0, int(seconds))
+    d, rem = divmod(secs, 86400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    if d:
+        return f"{d}d {h}h {m}m"
+    if h:
+        return f"{h}h {m}m"
+    if m:
+        return f"{m}m {s}s"
+    return f"{s}s"
+
+
+def collect_boot_recovery_notes(power_cut: bool, cleaned_temps: list[str]) -> list[str]:
+    """Inspect current boot logs for recovery actions triggered after a power cut."""
+    notes: list[str] = []
+
+    rc, kout = run_cmd(["journalctl", "-b", "-k", "--no-pager", "-q"], timeout=8)
+    if rc == 0 and kout:
+        klow = kout.lower()
+        if "orphan cleanup" in klow or "recovery complete" in klow or "replaying journal" in klow:
+            notes.append("Root ext4 filesystem ran orphan cleanup / journal recovery")
+
+    rc, fout = run_cmd(["journalctl", "-b", "-u", "systemd-fsck*", "--no-pager", "-q"], timeout=8)
+    if rc == 0 and fout:
+        flow = fout.lower()
+        if "dirty bit" in flow or "repaired" in flow or "fixed" in flow or "removing dirty" in flow:
+            notes.append("Boot/disk fsck repaired dirty bit or filesystem inconsistencies")
+
+    if is_ssd_configured():
+        rc, bout = run_cmd(["journalctl", "-b", "-u", "ssd-boot-heal.service", "--no-pager", "-q"], timeout=8)
+        if rc == 0 and bout:
+            blow = bout.lower()
+            if "empty the journal" in blow or "dirty flag" in blow or "corrupt" in blow:
+                notes.append("SSD pre-mount heal (ntfsfix -d) repaired NTFS dirty flag / journal")
+            elif power_cut and "ntfs partition" in blow:
+                notes.append("SSD pre-mount NTFS check/heal ran (ntfsfix -d)")
+
+        rc, hout = run_cmd(["journalctl", "-b", "-u", "ssd-hotplug.service", "--no-pager", "-q"], timeout=8)
+        if rc == 0 and hout and ("running ntfsfix" in hout.lower() or "explicit ntfs3 mount completed" in hout.lower()):
+            notes.append("SSD hotplug recovery remounted SSD and restarted containers")
+
+    if cleaned_temps:
+        notes.append(f"Purged {len(cleaned_temps)} incomplete download temp file(s) left by interruption")
+
+    tflags = read_throttled_flags()
+    if tflags & 0x10001:
+        notes.append(f"Firmware flagged under-voltage (&lt;4.63V, throttled=0x{tflags:x})")
+
+    return notes
+
+
+def register_commands() -> None:
+    cmds = [
+        {"command": "menu", "description": "Open control panel menu"},
+        {"command": "stats", "description": "Live CPU, temp, RAM, disk & IP stats"},
+        {"command": "downloads", "description": "SSD downloader & active transfers"},
+        {"command": "dl", "description": "Download a link to SSD (/dl <url>)"},
+        {"command": "docker", "description": "Manage & restart Docker containers"},
+    ]
+    if is_ssd_configured():
+        cmds.append({"command": "ssd", "description": "SSD status, self-heal & safe eject"})
+    cmds.extend([
+        {"command": "net", "description": "Network, Wi-Fi & service URLs"},
+        {"command": "reboot", "description": "Reboot Pi (with confirmation)"},
+        {"command": "shutdown", "description": "Shut down Pi (with confirmation)"},
+    ])
+    tg_call("setMyCommands", {"commands": cmds}, timeout=10)
+    tg_call("setChatMenuButton", {"menu_button": {"type": "commands"}}, timeout=10)
+
+
+def handle_sigterm(signum: int, _frame: object) -> None:
+    rc, jobs = run_cmd(["systemctl", "list-jobs", "--no-legend"], timeout=3)
+    jlow = jobs.lower() if rc == 0 else ""
+    rc_state, sstate = run_cmd(["systemctl", "is-system-running"], timeout=2)
+    is_system_stop = (
+        "shutdown.target" in jlow
+        or "reboot.target" in jlow
+        or "poweroff.target" in jlow
+        or "halt.target" in jlow
+        or "stopping" in sstate.lower()
+    )
+    if is_system_stop:
+        save_power_state(get_boot_id(), clean_shutdown=True)
+        if not SHUTDOWN_NOTIFIED:
+            if "reboot.target" in jlow:
+                send_msg(ALLOWED_CHAT_ID, f"🔄 <b>{socket.gethostname()} is rebooting...</b>")
+            else:
+                send_msg(ALLOWED_CHAT_ID, f"⏻ <b>{socket.gethostname()} is shutting down (power loss / poweroff)...</b>")
+    raise SystemExit(0)
+
+
 def monitor_loop() -> None:
     last_temp_alert = 0.0
     temp_alert_active = False
+    last_uv_alert = 0.0
+    uv_alert_active = False
     last_disk_alert: dict[str, float] = {}
     ssd_was_mounted = os.path.ismount(SSD_MOUNT) if is_ssd_configured() else False
     prev_running = {name for name, st, _ in get_containers() if st == "running"}
+    cur_boot_id = get_boot_id()
 
     time.sleep(20)
     while True:
         try:
             now = time.time()
+            save_power_state(cur_boot_id, clean_shutdown=False, last_alive=now)
+
+            tflags = read_throttled_flags()
+            if tflags & 0x1:
+                if not uv_alert_active or now - last_uv_alert > 900:
+                    send_msg(
+                        ALLOWED_CHAT_ID,
+                        f"⚡⚠️ <b>Power / Under-Voltage Alert!</b>\nInput voltage dropped below <b>4.63V</b> (<code>throttled=0x{tflags:x}</code>). Check power supply or impending outage.",
+                    )
+                    uv_alert_active = True
+                    last_uv_alert = now
+            elif uv_alert_active:
+                send_msg(ALLOWED_CHAT_ID, "🔌 <b>Power Voltage Normal</b>\nSupply voltage stabilized above 4.63V.")
+                uv_alert_active = False
+
             temp = read_cpu_temp()
             if temp is not None:
                 if temp >= TEMP_ALERT_C and (not temp_alert_active or now - last_temp_alert > 1800):
@@ -1129,19 +1296,30 @@ def monitor_loop() -> None:
         time.sleep(60)
 
 
-def send_boot_alert() -> None:
+def send_boot_alert(power_cut: bool = False, prev_state: dict | None = None, recovery_notes: list[str] | None = None) -> None:
     lan_ip, ts_ip, ssid = get_ips()
     temp = read_cpu_temp()
     ssd_status = "🟢 Mounted" if (is_ssd_configured() and os.path.ismount(SSD_MOUNT)) else ("🔴 Unmounted" if is_ssd_configured() else "N/A")
-    msg = (
-        f"✅ <b>{socket.gethostname()} is Online</b>\n"
-        f"• <b>LAN IP</b>: <code>{lan_ip}</code>\n"
-        f"• <b>Tailscale</b>: <code>{ts_ip}</code>\n"
-        f"• <b>Wi-Fi</b>: {ssid}\n"
-        f"• <b>CPU Temp</b>: {f'{temp}°C' if temp is not None else 'N/A'}\n"
-        f"• <b>SSD ({SSD_MOUNT})</b>: {ssd_status}"
-    )
-    send_msg(ALLOWED_CHAT_ID, msg, main_menu_kb())
+    lines = [
+        f"✅ <b>{socket.gethostname()} is Online</b>",
+        f"• <b>LAN IP</b>: <code>{lan_ip}</code>",
+        f"• <b>Tailscale</b>: <code>{ts_ip}</code>",
+        f"• <b>Wi-Fi</b>: {ssid}",
+        f"• <b>CPU Temp</b>: {f'{temp}°C' if temp is not None else 'N/A'}",
+        f"• <b>SSD ({SSD_MOUNT})</b>: {ssd_status}",
+    ]
+    if power_cut:
+        last_alive = (prev_state or {}).get("last_alive")
+        lines.extend(["", "⚡ <b>Unexpected Power Cut / Unclean Shutdown Detected!</b>"])
+        if last_alive:
+            last_str = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(last_alive)))
+            outage = fmt_duration(time.time() - float(last_alive))
+            lines.append(f"• <b>Last Alive</b>: <code>{last_str}</code> (down ~{outage})")
+    if recovery_notes:
+        lines.extend(["", "🛠 <b>Extra Boot Recovery Steps</b>"])
+        for note in recovery_notes:
+            lines.append(f"• {note}")
+    send_msg(ALLOWED_CHAT_ID, "\n".join(lines), main_menu_kb())
 
 
 def main() -> None:
@@ -1149,9 +1327,19 @@ def main() -> None:
         print("[ERROR] BOT_TOKEN and ALLOWED_CHAT_ID must be set in .env", flush=True)
         raise SystemExit(1)
 
+    signal.signal(signal.SIGTERM, handle_sigterm)
     print(f"[INFO] Starting Pi Telegram Bot for chat_id={ALLOWED_CHAT_ID}", flush=True)
-    cleanup_stale_temps(DOWNLOAD_DIR)
-    send_boot_alert()
+    register_commands()
+
+    cleaned_temps = cleanup_stale_temps(DOWNLOAD_DIR)
+    prev_state = load_power_state()
+    cur_boot_id = get_boot_id()
+    is_new_boot = bool(prev_state.get("boot_id")) and prev_state.get("boot_id") != cur_boot_id
+    power_cut = is_new_boot and not bool(prev_state.get("clean_shutdown", False))
+    recovery_notes = collect_boot_recovery_notes(power_cut, cleaned_temps) if (is_new_boot or cleaned_temps) else []
+    save_power_state(cur_boot_id, clean_shutdown=False)
+
+    send_boot_alert(power_cut=power_cut, prev_state=prev_state, recovery_notes=recovery_notes)
 
     t = threading.Thread(target=monitor_loop, daemon=True)
     t.start()
